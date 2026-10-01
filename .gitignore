@@ -1,0 +1,22 @@
+# ROS/colcon 생성 파일
+/build/
+/install/
+/log/
+.tmp_roslog/
+.ros_cli_logs/
+
+# GitHub 100MB 제한을 넘는 중복 Fast-LIO 백업 지도
+**/scans_fastlio_backup.pcd
+
+# Python 임시 파일
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# 편집기 설정
+.vscode/
+.cursor/
+*.swp
+
+# 운영체제 임시 파일
+.DS_Store

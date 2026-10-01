@@ -1,0 +1,47 @@
+<?xml version="1.0"?>
+<robot xmlns:xacro="http://www.ros.org/wiki/xacro">
+
+  <link name="mid360_link">
+    <inertial>
+      <origin xyz="-0.3 -0.075 -0.015"/>
+      <mass value="1"/>
+      <inertia ixx="0.01" ixy="0.0" ixz="0.0" iyy="0.01" iyz="0.0" izz="0.01"/>
+    </inertial>
+
+    <collision>
+      <origin xyz="0 0 0"/>
+      <geometry>
+        <box size="0.07 0.07 0.04"/>
+      </geometry>
+    </collision>
+
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <box size="0.07 0.07 0.04"/>
+      </geometry>
+      <material name="black">
+        <color rgba="0 0 0 1.0"/>
+      </material>
+    </visual>
+  </link>
+
+  <!--
+    base_link -> mid360_link extrinsic.
+    2026-04-21: calibrated from rosbag (pure-rotation circle fit, segs #1,#2,#4).
+      fitted radius   = 0.216..0.232 m  (mean ~0.224 m)
+      fitted x_offset = +0.208..+0.233 m
+      fitted y_offset = +0.013..+0.058 m
+    Previous URDF value was (0.18, 0.0, 0.26) which under-reports the
+    forward offset by ~4 cm and ignores a small +Y offset; this caused
+    visible LiDAR wobble during in-place rotation.
+    TODO: verify Z and rpy with a ruler + spirit level; the analysis
+    cannot determine them from XY-plane motion alone.
+  -->
+  <joint name="mid360_joint" type="fixed">
+    <origin rpy="0 0 0" xyz="0.0 0.03 0.26"/>
+    <parent link="base_link"/>
+    <child link="mid360_link"/>
+  </joint>
+
+</robot>

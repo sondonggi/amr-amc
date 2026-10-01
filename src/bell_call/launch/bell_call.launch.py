@@ -1,0 +1,61 @@
+import os
+
+from ament_index_python.packages import get_package_share_directory
+from launch import LaunchDescription
+from launch.actions import DeclareLaunchArgument
+from launch.substitutions import LaunchConfiguration
+from launch_ros.actions import Node
+
+
+def generate_launch_description():
+    pkg_share = get_package_share_directory("bell_call")
+    default_map = os.path.join(pkg_share, "config", "bell_map.yaml")
+
+    bell_map_arg = DeclareLaunchArgument(
+        "bell_map_file", default_value=default_map,
+        description="Bell ID -> 스테이션 매핑 yaml 경로",
+    )
+    port_arg = DeclareLaunchArgument(
+        "port", default_value="",
+        description="수신기 시리얼 포트 (빈 값=자동 탐지)",
+    )
+    idle_return_arg = DeclareLaunchArgument(
+        "idle_return", default_value="home",
+        description="호출이 없을 때 복귀할 스테이션",
+    )
+    serve_timeout_arg = DeclareLaunchArgument(
+        "serve_timeout_sec", default_value="0.0",
+        description="도착 후 자동 완료 시간(초). 0=HMI 완료 버튼만 사용",
+    )
+
+    bell_map_file = LaunchConfiguration("bell_map_file")
+    port = LaunchConfiguration("port")
+    idle_return = LaunchConfiguration("idle_return")
+    serve_timeout = LaunchConfiguration("serve_timeout_sec")
+
+    bell_driver = Node(
+        package="bell_call",
+        executable="bell_driver",
+        name="bell_driver",
+        output="screen",
+        parameters=[{
+            "port": port,
+            "bell_map_file": bell_map_file,
+        }],
+    )
+
+    call_manager = Node(
+        package="bell_call",
+        executable="call_manager",
+        name="call_manager",
+        output="screen",
+        parameters=[{
+            "idle_return": idle_return,
+            "serve_timeout_sec": serve_timeout,
+        }],
+    )
+
+    return LaunchDescription([
+        bell_map_arg, port_arg, idle_return_arg, serve_timeout_arg,
+        bell_driver, call_manager,
+    ])

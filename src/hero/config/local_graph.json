@@ -1,0 +1,79 @@
+{
+  "nodes": [
+    {
+      "id": 1,
+      "name": "home",
+      "type": "station",
+      "x": 0.0,
+      "y": 0.0,
+      "yaw": 0.0,
+      "max_vel": 0.5,
+      "robot_work": false,
+      "stop_turn": false,
+      "narrow_zone": "off"
+    },
+    {
+      "id": 3,
+      "name": "2",
+      "type": "station",
+      "x": 5.715,
+      "y": 3.116,
+      "yaw": 0.036,
+      "max_vel": 0.0,
+      "wait_sec": 0.0,
+      "robot_work": false,
+      "stop_turn": false,
+      "narrow_zone": ""
+    },
+    {
+      "id": 4,
+      "name": "1",
+      "type": "station",
+      "x": 5.715,
+      "y": 0.116,
+      "yaw": 0.036,
+      "max_vel": 0.0,
+      "wait_sec": 10.0,
+      "robot_work": false,
+      "stop_turn": false,
+      "narrow_zone": ""
+    }
+  ],
+  "edges": [
+    {
+      "id": 1,
+      "from_node_id": 4,
+      "to_node_id": 3,
+      "length": 3.0,
+      "type": "straight",
+      "bidirectional": true
+    },
+    {
+      "id": 2,
+      "from_node_id": 1,
+      "to_node_id": 4,
+      "length": 5.716,
+      "type": "straight",
+      "bidirectional": true
+    }
+  ],
+  "robots": [
+    {
+      "id": 1,
+      "name": "amr_1",
+      "x": 0.0,
+      "y": 0.0,
+      "theta": 0.0
+    }
+  ],
+  "obstacle_zone_profiles": {
+    "narrow": {
+      "stop_distance_m": 0.4,
+      "clear_distance_m": 0.5,
+      "front_angle_deg": 35.0,
+      "timeout_sec": 0.5
+    }
+  },
+  "obstacle_lidar_yaw_offset_deg": 10.0,
+  "sequences": {}
+}
