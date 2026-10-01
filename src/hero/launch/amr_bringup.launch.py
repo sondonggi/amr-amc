@@ -22,6 +22,7 @@ def generate_launch_description():
     launch_hmi = LaunchConfiguration('launch_hmi')
     launch_bell = LaunchConfiguration('launch_bell')
     launch_status_light = LaunchConfiguration('launch_status_light')
+    estop_enabled = LaunchConfiguration('estop_enabled')
     status_light_host = LaunchConfiguration('status_light_host')
     base_cloud_publish_period = LaunchConfiguration('base_cloud_publish_period')
 
@@ -55,6 +56,7 @@ def generate_launch_description():
         ),
         launch_arguments={
             'host': status_light_host,
+            'estop_enabled': estop_enabled,
         }.items(),
         condition=IfCondition(launch_status_light),
     )
@@ -84,7 +86,12 @@ def generate_launch_description():
         DeclareLaunchArgument(
             'launch_status_light',
             default_value='true',
-            description='Start amr_io status_light (크레비스 I/O 3색등 + 부저)',
+            description='Start amr_io (크레비스 I/O 상태등 + 선택적 물리 비상정지)',
+        ),
+        DeclareLaunchArgument(
+            'estop_enabled',
+            default_value='true',
+            description='Start physical emergency-stop input node',
         ),
         DeclareLaunchArgument(
             'status_light_host',

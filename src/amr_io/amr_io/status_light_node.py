@@ -9,9 +9,8 @@ status_light_node
 
   대기(미션 없음) -> 청색       운행중 -> 녹색       에러 -> 적색 + 부저
 
-적색과 부저는 미션 수행 중(mission_states, 기본 navigating)에만 낸다. 주차해
-둔 로봇에서 비상정지를 눌렀다고 부저가 울리면 곤란하기 때문이다. 미션 중이
-아닐 때는 어떤 이상이 있어도 청색 대기등만 유지한다.
+대기 중 비상정지는 적색만 점등하고 부저는 울리지 않는다. 미션 수행 중
+(mission_states, 기본 navigating)의 비상정지/이상은 적색과 부저를 함께 낸다.
 
 미션 중의 에러 조건은 주행 실패 / 비상정지(HMI, 물리) / 전방 장애물 차단이다.
 
@@ -104,6 +103,7 @@ class StatusLightNode(Node):
         self.estop_active = False
         self.io_estop_engaged = False
         self.obstacle_blocked = False
+        self._mission_active = False
 
         self.lamp_state = STATE_IDLE
         self._last_written_mask = None
@@ -141,12 +141,26 @@ class StatusLightNode(Node):
     # ------------------------------------------------------------------
     def _on_nav_state(self, msg):
         self.nav_state = (msg.data or "idle").strip() or "idle"
+        if self.nav_state in self.mission_states:
+            self._mission_active = True
+        elif (
+            self.nav_state not in NAV_ERROR_STATES
+            and not self.estop_active
+            and not self.io_estop_engaged
+        ):
+            self._mission_active = False
 
     def _on_emergency_stop(self, msg):
         self.estop_active = bool(msg.data)
+        if not self.estop_active and not self.io_estop_engaged:
+            if self.nav_state not in self.mission_states:
+                self._mission_active = False
 
     def _on_io_estop(self, msg):
         self.io_estop_engaged = bool(msg.data)
+        if not self.io_estop_engaged and not self.estop_active:
+            if self.nav_state not in self.mission_states:
+                self._mission_active = False
 
     def _on_obstacle_blocked(self, msg):
         self.obstacle_blocked = bool(msg.data)
@@ -155,12 +169,12 @@ class StatusLightNode(Node):
     # 상태 판정
     # ------------------------------------------------------------------
     def _resolve_state(self):
-        # 미션 중이 아니면 어떤 이상도 표시하지 않는다. 세워둔 로봇에서
-        # 비상정지를 눌렀다고 부저가 울리는 것을 막기 위한 것이다.
-        if self.nav_state not in self.mission_states:
-            return STATE_IDLE
+        # 비상정지는 주행 여부와 관계없이 적색으로 표시한다. 대기 중에는
+        # _resolve_mask()가 부저를 제외하고 적색만 출력한다.
         if self.io_estop_engaged or self.estop_active:
             return STATE_ERROR
+        if not self._mission_active:
+            return STATE_IDLE
         if self.nav_state in NAV_ERROR_STATES:
             return STATE_ERROR
         if self.obstacle_is_error and self.obstacle_blocked:
@@ -169,6 +183,15 @@ class StatusLightNode(Node):
 
     def _resolve_mask(self, state, now):
         """상태를 출력 워드 값으로 바꾼다. 부저 단속음도 워드 전체를 다시 쓴다."""
+        idle_estop = (
+            state == STATE_ERROR
+            and not self._mission_active
+            and (self.io_estop_engaged or self.estop_active)
+        )
+        if idle_estop:
+            self._buzzer_on = False
+            return mask_for_state(STATE_ERROR, buzzer=False)
+
         if state != STATE_ERROR or not self.buzzer_blink:
             self._buzzer_on = True
             return mask_for_state(state)

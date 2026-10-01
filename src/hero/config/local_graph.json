@@ -33,7 +33,7 @@
       "y": 0.116,
       "yaw": 0.036,
       "max_vel": 0.0,
-      "wait_sec": 10.0,
+      "wait_sec": 5.0,
       "robot_work": false,
       "stop_turn": false,
       "narrow_zone": ""

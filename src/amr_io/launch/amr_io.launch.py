@@ -2,6 +2,7 @@ from typing import List
 
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
+from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
@@ -40,6 +41,10 @@ def generate_launch_description():
         "estop_poll_period_sec", default_value="0.05",
         description="비상정지 입력 폴링 주기(초). 반응 지연을 지배한다",
     )
+    estop_enabled_arg = DeclareLaunchArgument(
+        "estop_enabled", default_value="true",
+        description="물리 비상정지 입력 노드 실행 여부",
+    )
 
     status_light = Node(
         package="amr_io",
@@ -76,6 +81,7 @@ def generate_launch_description():
         output="screen",
         respawn=True,
         respawn_delay=1.0,
+        condition=IfCondition(LaunchConfiguration("estop_enabled")),
         parameters=[{
             "host": LaunchConfiguration("host"),
             "channel": ParameterValue(
@@ -96,6 +102,7 @@ def generate_launch_description():
         mission_states_arg,
         estop_channel_arg,
         estop_poll_arg,
+        estop_enabled_arg,
         estop,
         status_light,
     ])

@@ -2231,18 +2231,18 @@ class AmrHmiWindow(QMainWindow):
                 background: transparent;
             }
             QTabWidget::pane {
-                border: 1px solid #334155;
+                border: 2px solid #33486f;
                 border-radius: 0 8px 8px 8px;
-                background: #0a1020;
+                background: #080e1b;
                 top: -1px;
                 padding: 6px;
             }
             QTabBar::tab {
-                background: #0f1729;
-                color: #64748b;
+                background: #1b2740;
+                color: #a8b6cc;
                 padding: 8px 26px;
                 margin-right: 4px;
-                border: 1px solid #1f2a44;
+                border: 2px solid #33486f;
                 border-bottom: none;
                 border-top-left-radius: 10px;
                 border-top-right-radius: 10px;
@@ -2251,14 +2251,15 @@ class AmrHmiWindow(QMainWindow):
                 min-width: 72px;
             }
             QTabBar::tab:selected {
-                background: #0a1020;
-                color: #f8fafc;
-                border: 1px solid #334155;
-                border-bottom: 1px solid #0a1020;
+                background: #1d4ed8;
+                color: #ffffff;
+                border: 2px solid #60a5fa;
+                border-bottom: 2px solid #1d4ed8;
             }
             QTabBar::tab:hover:!selected {
-                color: #94a3b8;
-                background: #131c33;
+                color: #ffffff;
+                background: #29416a;
+                border-color: #4f6f9f;
             }
 
             QListWidget, QTextEdit {
