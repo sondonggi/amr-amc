@@ -116,6 +116,9 @@ def main():
                     help='이 거리(m) 미만 점 제거(자기 몸체)')
     ap.add_argument('--max-range', type=float, default=50.0,
                     help='이 거리(m) 초과 점 제거')
+    ap.add_argument('--fov-deg', type=float, default=360.0,
+                    help='라이다 정면(+x) 기준 이 각도(도) 안의 점만 쌓는다. 로봇 뒤를 따라 '
+                         '걷는 사람 잔상을 빼려면 180 (기본 360=전방위)')
     ap.add_argument('--traj', default='traj_lidar.txt',
                     help='덤프 내 궤적 파일명 (기본 traj_lidar.txt)')
     ap.add_argument('--compact-million', type=float, default=5.0,
@@ -156,6 +159,7 @@ def main():
     t_hi = times[-1] + 0.06
     min_r2 = args.min_range ** 2
     max_r2 = args.max_range ** 2
+    half_fov = np.radians(args.fov_deg) / 2.0
 
     # 메모리 안전(증분 압축): 버퍼가 임계치를 넘으면 즉시 전역 voxel 다운샘플로
     # 병합. 이렇게 하면 peak RAM 이 '주행 시간'이 아니라 '최종 맵 크기(면적)'에
@@ -189,6 +193,8 @@ def main():
 
         r2 = np.einsum('ij,ij->i', xyz, xyz)
         m = np.isfinite(r2) & (r2 >= min_r2) & (r2 <= max_r2)
+        if args.fov_deg < 360.0:
+            m &= np.abs(np.arctan2(xyz[:, 1], xyz[:, 0])) <= half_fov
         if not np.any(m):
             continue
         xyz = xyz[m]

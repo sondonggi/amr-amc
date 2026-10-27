@@ -35,7 +35,9 @@
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <future>
 #include <limits>
+#include <memory>
 #include <string>
 #include <vector>
 #include <deque>
@@ -59,6 +61,7 @@ public:
     this->declare_parameter("use_local_map_crop", true);
     this->declare_parameter("local_map_radius", 18.0);
     this->declare_parameter("local_map_min_points", 500);
+    this->declare_parameter("local_map_refresh_distance", 3.0);
     this->declare_parameter("multi_resolution_ndt", true);
     this->declare_parameter("ndt_coarse_resolution_factor", 2.0);
     this->declare_parameter("gicp_fallback_enabled", true);
@@ -128,6 +131,7 @@ public:
     use_local_map_crop_ = this->get_parameter("use_local_map_crop").as_bool();
     local_map_radius_ = this->get_parameter("local_map_radius").as_double();
     local_map_min_points_ = this->get_parameter("local_map_min_points").as_int();
+    target_refresh_distance_ = this->get_parameter("local_map_refresh_distance").as_double();
     multi_resolution_ndt_ = this->get_parameter("multi_resolution_ndt").as_bool();
     ndt_coarse_resolution_factor_ = this->get_parameter("ndt_coarse_resolution_factor").as_double();
     gicp_fallback_enabled_ = this->get_parameter("gicp_fallback_enabled").as_bool();
@@ -348,39 +352,142 @@ private:
     return local;
   }
 
+  using Ndt = pcl::NormalDistributionsTransform<pcl::PointXYZ, pcl::PointXYZ>;
+
+  // Local map crop with its NDT voxel grids already built. Building the grids
+  // (setInputTarget / setResolution) dominated match time when it was redone
+  // every match, so targets are reused until the robot moves away from center.
+  struct NdtTarget
+  {
+    pcl::PointCloud<pcl::PointXYZ>::Ptr cloud;
+    std::shared_ptr<Ndt> coarse;  // null when multi-resolution is off
+    std::shared_ptr<Ndt> fine;
+    Eigen::Vector2d center{Eigen::Vector2d::Zero()};
+    bool full_map{false};
+  };
+
+  std::shared_ptr<Ndt> makeNdt(double resolution, const pcl::PointCloud<pcl::PointXYZ>::Ptr &cloud) const
+  {
+    auto ndt = std::make_shared<Ndt>();
+    ndt->setTransformationEpsilon(ndt_epsilon_);
+    ndt->setStepSize(ndt_step_size_);
+    ndt->setMaximumIterations(ndt_max_iterations_);
+    ndt->setResolution(resolution);
+    ndt->setInputTarget(cloud);
+    return ndt;
+  }
+
+  std::shared_ptr<NdtTarget> buildNdtTarget(const Eigen::Vector3d &center)
+  {
+    auto target = std::make_shared<NdtTarget>();
+    Eigen::Affine3d pose = Eigen::Affine3d::Identity();
+    pose.translation() = center;
+    target->cloud = cropMapAround(pose);
+    target->full_map = (target->cloud == map_cloud_);
+    target->center = center.head<2>();
+    if (multi_resolution_ndt_ && ndt_coarse_resolution_factor_ > 1.01) {
+      target->coarse = makeNdt(ndt_resolution_ * ndt_coarse_resolution_factor_, target->cloud);
+    }
+    target->fine = makeNdt(ndt_resolution_, target->cloud);
+    return target;
+  }
+
+  // Returns a ready target around `center`. Rebuilds in the background once
+  // the robot is refresh distance from the cached center; blocks only when no
+  // usable target exists (startup, HMI spawn, or moved past the hard limit).
+  std::shared_ptr<NdtTarget> acquireNdtTarget(const Eigen::Vector3d &center)
+  {
+    if (pending_target_.valid() &&
+        pending_target_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+      ndt_target_ = pending_target_.get();
+      ++target_rebuilds_async_;
+    }
+
+    if (ndt_target_ && ndt_target_->full_map && !use_local_map_crop_) {
+      return ndt_target_;
+    }
+
+    const double dist = ndt_target_ ?
+        (center.head<2>() - ndt_target_->center).norm() :
+        std::numeric_limits<double>::infinity();
+    const double hard_limit = 0.5 * local_map_radius_;
+    const double refresh = std::min(target_refresh_distance_, hard_limit);
+
+    if (dist > hard_limit) {
+      if (pending_target_.valid()) {
+        pending_target_.wait();
+        auto pending = pending_target_.get();
+        if ((center.head<2>() - pending->center).norm() <= hard_limit) {
+          ndt_target_ = pending;
+          ++target_rebuilds_async_;
+          return ndt_target_;
+        }
+      }
+      ndt_target_ = buildNdtTarget(center);
+      ++target_rebuilds_sync_;
+    } else if (dist > refresh && !pending_target_.valid()) {
+      pending_target_ = std::async(std::launch::async, [this, center]() {
+        return buildNdtTarget(center);
+      });
+    }
+    return ndt_target_;
+  }
+
   MatchResult runNdtMatch(
       const pcl::PointCloud<pcl::PointXYZ>::Ptr &scan,
-      const pcl::PointCloud<pcl::PointXYZ>::Ptr &target,
+      const NdtTarget &target,
       const Eigen::Matrix4f &initial_guess)
   {
     MatchResult result;
     result.matcher = "ndt";
 
-    std::vector<double> resolutions;
-    if (multi_resolution_ndt_ && ndt_coarse_resolution_factor_ > 1.01) {
-      resolutions.push_back(ndt_resolution_ * ndt_coarse_resolution_factor_);
-    }
-    resolutions.push_back(ndt_resolution_);
+    // Fine-only matching cannot pull back offsets beyond ~5 cm reliably, so the
+    // coarse stage runs on every match.
+    std::vector<Ndt *> stages;
+    if (target.coarse) stages.push_back(target.coarse.get());
+    stages.push_back(target.fine.get());
 
     Eigen::Matrix4f guess = initial_guess;
     pcl::PointCloud<pcl::PointXYZ> aligned;
-    ndt_.setInputTarget(target);
-    ndt_.setInputSource(scan);
-    for (double resolution : resolutions) {
-      ndt_.setResolution(resolution);
-      ndt_.align(aligned, guess);
-      result.converged = ndt_.hasConverged();
-      result.score = ndt_.getFitnessScore();
-      result.iterations = ndt_.getFinalNumIteration();
-      result.final_tf = ndt_.getFinalTransformation().cast<double>();
+    for (Ndt *ndt : stages) {
+      ndt->setInputSource(scan);
+      ndt->align(aligned, guess);
+      result.converged = ndt->hasConverged();
+      result.score = ndt->getFitnessScore();
+      result.iterations = ndt->getFinalNumIteration();
+      result.final_tf = ndt->getFinalTransformation().cast<double>();
       if (!result.converged) {
         break;
       }
-      guess = ndt_.getFinalTransformation();
+      guess = ndt->getFinalTransformation();
     }
 
     result.accepted = result.converged && result.score <= ndt_score_threshold_;
     return result;
+  }
+
+  void recordMatchTime(double seconds)
+  {
+    match_time_sum_ += seconds;
+    match_time_max_ = std::max(match_time_max_, seconds);
+    ++match_time_count_;
+    const auto now = std::chrono::steady_clock::now();
+    if (last_match_stats_tp_.time_since_epoch().count() == 0) {
+      last_match_stats_tp_ = now;
+      return;
+    }
+    if (now - last_match_stats_tp_ < std::chrono::seconds(30)) return;
+    RCLCPP_INFO(this->get_logger(),
+                "Match time (30s): avg %.0f ms, max %.0f ms, n=%d | map target rebuilds: "
+                "background %d, blocking %d",
+                1000.0 * match_time_sum_ / match_time_count_, 1000.0 * match_time_max_,
+                match_time_count_, target_rebuilds_async_, target_rebuilds_sync_);
+    match_time_sum_ = 0.0;
+    match_time_max_ = 0.0;
+    match_time_count_ = 0;
+    target_rebuilds_async_ = 0;
+    target_rebuilds_sync_ = 0;
+    last_match_stats_tp_ = now;
   }
 
   MatchResult runGicpMatch(
@@ -570,11 +677,9 @@ private:
     RCLCPP_INFO(this->get_logger(), "  Downsampled map points: %zu (leaf=%.2f)",
                 map_cloud_->size(), leaf);
 
-    ndt_.setTransformationEpsilon(this->get_parameter("ndt_epsilon").as_double());
-    ndt_.setStepSize(this->get_parameter("ndt_step_size").as_double());
-    ndt_.setResolution(ndt_resolution_);
-    ndt_.setMaximumIterations(this->get_parameter("ndt_max_iterations").as_int());
-    ndt_.setInputTarget(map_cloud_);
+    ndt_epsilon_ = this->get_parameter("ndt_epsilon").as_double();
+    ndt_step_size_ = this->get_parameter("ndt_step_size").as_double();
+    ndt_max_iterations_ = this->get_parameter("ndt_max_iterations").as_int();
 
     gicp_.setMaximumIterations(this->get_parameter("gicp_max_iterations").as_int());
     gicp_.setMaxCorrespondenceDistance(this->get_parameter("gicp_max_correspondence_distance").as_double());
@@ -917,14 +1022,19 @@ private:
         correction_remaining_ -= tf_publish_period_sec_;
         if (correction_remaining_ < 0.0) correction_remaining_ = 0.0;
 
+        Eigen::Quaterniond q_cur(map_to_odom_.rotation());
         Eigen::Quaterniond q_tgt(target_map_to_odom_.rotation());
-        Eigen::Vector3d t_interp = map_to_odom_.translation() +
-            step * (target_map_to_odom_.translation() - map_to_odom_.translation());
 
-        // Translation may slerp, but yaw must snap. Slerping map->odom yaw
-        // makes map->base heading lag real motion → HMI/Nav2 fishtail.
-        map_to_odom_.translation() = t_interp;
-        map_to_odom_.linear() = q_tgt.toRotationMatrix();
+        // Spread both heading and position over correction_duration and
+        // interpolate the body position in map, not the map->odom translation:
+        // far from the odom origin a rotation step would otherwise swing the
+        // body by |p_odom| * dyaw (the old fishtail when yaw was slerped).
+        const Eigen::Vector3d p_odom = fastlio_odom_T_body.translation();
+        const Eigen::Vector3d p_old = map_to_odom_ * p_odom;
+        const Eigen::Vector3d p_tgt = target_map_to_odom_ * p_odom;
+        const Eigen::Vector3d p_interp = p_old + step * (p_tgt - p_old);
+        map_to_odom_.linear() = q_cur.slerp(step, q_tgt).normalized().toRotationMatrix();
+        map_to_odom_.translation() = p_interp - map_to_odom_.linear() * p_odom;
       }
 
       current_map_to_odom = map_to_odom_;
@@ -1080,14 +1190,16 @@ private:
 
     Eigen::Affine3d init_guess = current_map_to_odom * fastlio_pose;
 
-    pcl::PointCloud<pcl::PointXYZ>::Ptr match_map = cropMapAround(init_guess);
+    const auto ndt_t0 = std::chrono::steady_clock::now();
+    const std::shared_ptr<NdtTarget> target = acquireNdtTarget(init_guess.translation());
+    const pcl::PointCloud<pcl::PointXYZ>::Ptr &match_map = target->cloud;
     const Eigen::Matrix4f initial_guess_f = init_guess.matrix().cast<float>();
 
     MatchResult match;
     if (matcher_ == "gicp") {
       match = runGicpMatch(scan_filtered, match_map, initial_guess_f);
     } else {
-      match = runNdtMatch(scan_filtered, match_map, initial_guess_f);
+      match = runNdtMatch(scan_filtered, *target, initial_guess_f);
       if (!match.accepted && gicp_fallback_enabled_) {
         Eigen::Matrix4f gicp_guess = initial_guess_f;
         if (match.converged) {
@@ -1102,6 +1214,7 @@ private:
         }
       }
     }
+    recordMatchTime(std::chrono::duration<double>(std::chrono::steady_clock::now() - ndt_t0).count());
 
     publishMatchScore(match.score);
     if (pose_epoch_.load(std::memory_order_relaxed) != epoch_at_start) {
@@ -1145,13 +1258,20 @@ private:
           RCLCPP_INFO(this->get_logger(),
                       "First convergence (%s). Score: %.4f", match.matcher.c_str(), match.score);
         } else {
-          Eigen::Vector3d t_old = map_to_odom_.translation();
-          Eigen::Vector3d t_new = new_map_to_odom.translation();
-          Eigen::Vector3d t_diff = t_new - t_old;
+          // Gate and damp the correction of the body pose in map, not of
+          // map->odom: a small yaw fix far from the odom origin moves the
+          // map->odom translation by |p_odom| * dyaw and was rejected as a jump.
+          const Eigen::Affine3d map_T_body_pred = map_to_odom_ * fastlio_pose;
+          Eigen::Vector3d t_old = map_T_body_pred.translation();
+          Eigen::Vector3d t_diff = map_T_body.translation() - t_old;
 
-          Eigen::Quaterniond q_old(map_to_odom_.rotation());
-          Eigen::Quaterniond q_new(new_map_to_odom.rotation());
-          double angle_diff = q_old.angularDistance(q_new);
+          // Correct heading only (rotation about map Z). Roll/pitch stay as
+          // predicted: the robot drives on a flat floor, and NDT tilt noise
+          // otherwise leaks into the 2D heading Nav2/RPP steer on.
+          const Eigen::Matrix3d R_old = map_T_body_pred.rotation();
+          const Eigen::Matrix3d R_delta = map_T_body.rotation() * R_old.transpose();
+          const double yaw_diff = std::atan2(R_delta(1, 0), R_delta(0, 0));
+          double angle_diff = std::abs(yaw_diff);
 
           double trans_diff = t_diff.head<2>().norm();
 
@@ -1183,10 +1303,12 @@ private:
           }
 
           Eigen::Vector3d t_target = t_old + effective_alpha * t_diff;
-          Eigen::Quaterniond q_target = q_old.slerp(rot_alpha, q_new);
 
-          target_map_to_odom_.translation() = t_target;
-          target_map_to_odom_.linear() = q_target.toRotationMatrix();
+          Eigen::Affine3d map_T_body_target = Eigen::Affine3d::Identity();
+          map_T_body_target.translation() = t_target;
+          map_T_body_target.linear() =
+              Eigen::AngleAxisd(rot_alpha * yaw_diff, Eigen::Vector3d::UnitZ()).toRotationMatrix() * R_old;
+          target_map_to_odom_ = map_T_body_target * fastlio_pose.inverse();
           correction_remaining_ = correction_duration_;
 
           RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 3000,
@@ -1261,7 +1383,18 @@ private:
   std::chrono::steady_clock::time_point last_pose_save_tp_{};
 
   pcl::PointCloud<pcl::PointXYZ>::Ptr map_cloud_;
-  pcl::NormalDistributionsTransform<pcl::PointXYZ, pcl::PointXYZ> ndt_;
+  double ndt_epsilon_{0.01};
+  double ndt_step_size_{0.1};
+  int ndt_max_iterations_{30};
+  double target_refresh_distance_{3.0};
+  std::shared_ptr<NdtTarget> ndt_target_;
+  std::future<std::shared_ptr<NdtTarget>> pending_target_;
+  double match_time_sum_{0.0};
+  double match_time_max_{0.0};
+  int match_time_count_{0};
+  int target_rebuilds_async_{0};
+  int target_rebuilds_sync_{0};
+  std::chrono::steady_clock::time_point last_match_stats_tp_{};
   pcl::GeneralizedIterativeClosestPoint<pcl::PointXYZ, pcl::PointXYZ> gicp_;
   std::string matcher_;
   double gicp_score_threshold_{1.0};

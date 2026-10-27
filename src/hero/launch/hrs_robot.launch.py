@@ -57,19 +57,21 @@ def generate_launch_description():
         # 희박 맵에서 점을 덜 버려 정합/회전안정 개선. CPU 부하 시 0.5/0.15/0.6 로 절충.
         DeclareLaunchArgument("ndt_resolution", default_value="0.5"),
         DeclareLaunchArgument("ndt_step_size", default_value="0.1"),
-        DeclareLaunchArgument("ndt_epsilon", default_value="0.01"),
+        # 0.01이면 PCL NDT가 1회 반복 후 멈춰 매칭당 ~0.1m밖에 못 당긴다(10/23 벤치).
+        DeclareLaunchArgument("ndt_epsilon", default_value="0.0001"),
         DeclareLaunchArgument("ndt_max_iterations", default_value="50"),
         DeclareLaunchArgument("voxel_leaf_size", default_value="0.1"),
         DeclareLaunchArgument("scan_voxel_leaf_size", default_value="0.15"),
-        # 매칭은 2 Hz + alpha 0.2 + 1s slerp 로 부드럽게.
+        # 매칭은 2 Hz + alpha 0.7 + 0.2s 보간(위치·방향 모두, 로봇 위치 기준).
         # trans/yaw 한도까지 줄이면 맵 원점(0,0) 정렬이 못 따라가서
         # home 근처가 밀린 것처럼 보인다. 한도는 원래대로 둔다.
+        # 천장+12m 스캔이면 매칭 1회 ~250ms라 4 Hz는 여유가 없다.
         DeclareLaunchArgument("match_frequency", default_value="2.0"),
-        DeclareLaunchArgument("min_scan_points", default_value="100"),
-        DeclareLaunchArgument("ndt_smoothing_alpha", default_value="0.2"),
+        DeclareLaunchArgument("min_scan_points", default_value="200"),
+        DeclareLaunchArgument("ndt_smoothing_alpha", default_value="0.4"),
         DeclareLaunchArgument("ndt_score_threshold", default_value="3.0"),
         DeclareLaunchArgument("use_local_map_crop", default_value="true"),
-        DeclareLaunchArgument("local_map_radius", default_value="12.0"),
+        DeclareLaunchArgument("local_map_radius", default_value="12.0"),  ##4.0 10/23: 실제 스캔 벤치에서 4m는 0.3m 밀림도 복구 실패 다수
         DeclareLaunchArgument("local_map_min_points", default_value="500"),
         DeclareLaunchArgument("multi_resolution_ndt", default_value="true"),
         DeclareLaunchArgument("ndt_coarse_resolution_factor", default_value="2.0"),
@@ -87,16 +89,16 @@ def generate_launch_description():
         DeclareLaunchArgument("max_imu_extrapolation_sec", default_value="0.50"),
         DeclareLaunchArgument("max_cloud_odom_sync_error_sec", default_value="0.10"),
         DeclareLaunchArgument("map_odom_publish_period_ms", default_value="0.0"),
-        DeclareLaunchArgument("scan_range_min", default_value="1.0"),
-        DeclareLaunchArgument("scan_range_max", default_value="12.0"),
+        DeclareLaunchArgument("scan_range_min", default_value="1.0"), ### 0.3 10/23
+        DeclareLaunchArgument("scan_range_max", default_value="12.0"), ### 4.0 10/23
         DeclareLaunchArgument("scan_z_min", default_value="-0.2"),
-        DeclareLaunchArgument("scan_z_max", default_value="1.2"),
+        DeclareLaunchArgument("scan_z_max", default_value="3.2"), ##10/23
         DeclareLaunchArgument("map_z_min", default_value="-0.2"),
-        DeclareLaunchArgument("map_z_max", default_value="1.2"),
+        DeclareLaunchArgument("map_z_max", default_value="3.5"), ###1.2 10/22, 10/23
         DeclareLaunchArgument("front_stop_enabled", default_value="true"),
         DeclareLaunchArgument("front_stop_distance", default_value="0.7"), ##0.5
         DeclareLaunchArgument("front_clear_distance", default_value="0.8"),
-        DeclareLaunchArgument("front_stop_angle_deg", default_value="60.0"),
+        DeclareLaunchArgument("front_stop_angle_deg", default_value="30.0"),
         DeclareLaunchArgument("front_min_valid_range", default_value="0.05"),
         DeclareLaunchArgument("front_lidar_offset_x", default_value="0.22"),
         DeclareLaunchArgument("front_lidar_offset_y", default_value="0.03"),
