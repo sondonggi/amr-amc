@@ -198,6 +198,10 @@ ALARM_REFRESH_MS = 1000
 WATCHDOG_REFRESH_MS = 5000
 NDT_SCORE_TOPIC = os.environ.get('HERO_HMI_NDT_SCORE_TOPIC', '/ndt_match_score')
 NDT_ALARM_THRESHOLD = float(os.environ.get('HERO_HMI_NDT_ALARM_THRESHOLD', '1.0'))
+# 한 샘플만으로 미션을 끊지 않는다. 이 시간 동안 계속 나쁘면 일시정지고,
+# 회복이 이 시간 유지되면 같은 구간을 그대로 재개한다.
+NDT_ALARM_HOLD_SEC = float(os.environ.get('HERO_HMI_NDT_ALARM_HOLD_SEC', '2.0'))
+NDT_ALARM_CLEAR_SEC = float(os.environ.get('HERO_HMI_NDT_ALARM_CLEAR_SEC', '2.0'))
 SLOW_GOAL_PREFIX = 'slow@'
 
 
@@ -224,6 +228,12 @@ class HmiRosNode(Node):
         self.obstacle_enable_pub = self.create_publisher(
             Bool, 'obstacle_detection_enabled', latched_qos()
         )
+        # 위치 점수가 나빠도 목적지를 취소하지 않는다. 게이트가 속도만 막고,
+        # 풀리면 navi 가 같은 구간을 다시 보낸다.
+        self.localization_hold_pub = self.create_publisher(
+            Bool, 'localization_hold', latched_qos()
+        )
+        self.set_localization_hold(False)
 
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
@@ -596,6 +606,14 @@ class HmiRosNode(Node):
         msg.data = station or ''
         self.call_complete_pub.publish(msg)
         self.get_logger().info(f'HMI call_complete: {station or "(current)"}')
+
+    def set_localization_hold(self, held: bool) -> None:
+        msg = Bool()
+        msg.data = held
+        self.localization_hold_pub.publish(msg)
+        self.get_logger().warn(
+            f'HMI localization hold: {"ON" if held else "OFF"}'
+        )
 
     def set_obstacle_detection_enabled(self, enabled: bool) -> None:
         msg = Bool()
@@ -1092,6 +1110,8 @@ class AmrHmiWindow(QMainWindow):
         self._seq_edit_dirty: bool = False            # 미저장 변경 여부
         self.estop_active: bool = False
         self.localization_alarm_active: bool = False
+        self._ndt_bad_since: Optional[float] = None
+        self._ndt_good_since: Optional[float] = None
         self._last_pose_key = None
         self._log_lines: List[str] = []
         self._alarm_log_lines: List[str] = []
@@ -2720,13 +2740,13 @@ class AmrHmiWindow(QMainWindow):
         self.spawn_at_node(node)
 
     def reset_alarm(self) -> None:
-        self.localization_alarm_active = False
-        self._resolve_error('localization', code='ndt_score')
+        self._ndt_bad_since = None
+        self._ndt_good_since = None
+        self._release_localization_hold('알람 리셋')
         if self.estop_active:
             self.set_emergency_stop(False)
         self._update_alarm_tab()
         self._update_selection_ui()
-        self._log('알람 리셋')
         self.tabs.setCurrentWidget(self.home_tab)
 
     def _trigger_localization_alarm(self, score: float) -> None:
@@ -2734,11 +2754,12 @@ class AmrHmiWindow(QMainWindow):
             return
         self.localization_alarm_active = True
         self.pending_goal_node = None
-        self.ros_node.cancel_navigation()
-        self.set_emergency_stop(True, record_event=False)
+        # 취소(/navigation_cancel)를 내면 call_manager 가 미션을 버리고 home 을
+        # 보낸다. 속도만 멈추고 목적지는 유지한다.
+        self.ros_node.set_localization_hold(True)
         message = (
-            f'NDT score {score:.3f} >= {NDT_ALARM_THRESHOLD:.1f}: '
-            '주행 중지'
+            f'NDT score {score:.3f} >= {NDT_ALARM_THRESHOLD:.1f} '
+            f'({NDT_ALARM_HOLD_SEC:.0f}s): 일시정지, 목적지는 유지'
         )
         self._log(message)
         self._record_error(
@@ -2753,14 +2774,49 @@ class AmrHmiWindow(QMainWindow):
         self._update_selection_ui()
         self.tabs.setCurrentWidget(self.alarm_tab)
 
+    def _release_localization_hold(self, reason: str) -> None:
+        was_active = self.localization_alarm_active
+        self.localization_alarm_active = False
+        self._resolve_error('localization', code='ndt_score')
+        self.ros_node.set_localization_hold(False)
+        if was_active:
+            self._log(reason)
+            self._update_alarm_tab()
+            self._update_selection_ui()
+            if self.tabs.currentWidget() is self.alarm_tab:
+                self.tabs.setCurrentWidget(self.home_tab)
+
     def _check_localization_alarm(self) -> None:
         if not self._ndt_score_fresh():
             return
         score = self.ros_node.ndt_score
         if score is None:
             return
+        now = time.time()
         if score >= NDT_ALARM_THRESHOLD:
-            self._trigger_localization_alarm(score)
+            self._ndt_good_since = None
+            if self._ndt_bad_since is None:
+                self._ndt_bad_since = now
+                return
+            if (
+                not self.localization_alarm_active
+                and (now - self._ndt_bad_since) >= NDT_ALARM_HOLD_SEC
+            ):
+                self._trigger_localization_alarm(score)
+            return
+
+        self._ndt_bad_since = None
+        if not self.localization_alarm_active:
+            self._ndt_good_since = None
+            return
+        if self._ndt_good_since is None:
+            self._ndt_good_since = now
+            return
+        if (now - self._ndt_good_since) >= NDT_ALARM_CLEAR_SEC:
+            self._ndt_good_since = None
+            self._release_localization_hold(
+                f'위치 점수 회복({score:.3f}) — 같은 목적지 재개'
+            )
 
     def _ndt_score_fresh(self) -> bool:
         score_time = self.ros_node.ndt_score_time

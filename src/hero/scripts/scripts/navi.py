@@ -57,7 +57,9 @@ GOAL_TIMEOUT_SEC = 120.0
 SERVER_WAIT_SEC = 20.0
 TF_LOOKUP_TIMEOUT_SEC = 0.2
 GRAPH_RELOAD_SEC = 2.0
-NEAREST_NODE_MAX_M = 3.0
+# 가장 긴 티칭 엣지(1.5→1.6, 21.2m) 한가운데는 노드에서 10.5m다.
+# 3m면 그 중간에서 재출발이 거절되므로, 절반보다 조금 넓게 둔다.
+NEAREST_NODE_MAX_M = 12.0
 WAYPOINT_ARRIVE_M = 0.35
 # navi 가 "노드 도착"을 직접 감지해 FollowPath 를 취소·정지시키는 거리. Nav2 goal
 # checker(xy_goal_tolerance)가 좁은 도착 창을 빠른 속도에서 놓치면 RPP 가 노드를
@@ -279,6 +281,11 @@ class LocalNavBridge(Node):
         self.create_subscription(
             Bool, "io/estop_engaged", self._on_io_estop, _latched_qos()
         )
+        # 위치 점수 일시정지. emergency_stop 처럼 미션을 취소하면 call_manager 가
+        # home 으로 보내므로, 장애물과 같이 같은 구간을 유지한 채 멈춘다.
+        self.create_subscription(
+            Bool, "localization_hold", self._on_localization_hold, _latched_qos()
+        )
 
         self.follow_client = ActionClient(self, FollowPath, "follow_path")
         self._estop_active = False
@@ -291,6 +298,8 @@ class LocalNavBridge(Node):
         self._obstacle_blocked_time = 0.0
         self._io_estop_engaged = False
         self._io_estop_time = 0.0
+        self._localization_hold = False
+        self._localization_hold_time = 0.0
         self._localization_ready = False
 
         # 로봇 작업(다관절 팔) 연동. robot_work 노드 도착 시 robot_arm_bridge 의
@@ -502,6 +511,76 @@ class LocalNavBridge(Node):
                 best_id = node.id
         return best_id
 
+    def _edges_under_robot(
+        self, x: float, y: float
+    ) -> List[Tuple[GraphNode, GraphNode, float, float]]:
+        """로봇이 올라 있는 티칭 엣지. (시작노드, 끝노드, t, 횡거리).
+
+        t 는 시작→끝 진행률(0~1). 선분 밖이거나 옆으로 0.6m 를 넘으면 제외한다.
+        단방향은 그 방향만, 양방향은 두 방향이 모두 후보가 된다.
+        """
+        found: List[Tuple[float, GraphNode, GraphNode, float]] = []
+        for src_id, neighbors in self.graph.adjacency.items():
+            src = self.graph.nodes_by_id.get(src_id)
+            if src is None:
+                continue
+            for dst_id, _length in neighbors:
+                dst = self.graph.nodes_by_id.get(dst_id)
+                if dst is None:
+                    continue
+                t, lateral, _, _ = self._project_point_on_segment(
+                    x, y, src.x, src.y, dst.x, dst.y
+                )
+                if t < 0.0 or t > 1.0 or lateral > MAX_OFF_EDGE_M:
+                    continue
+                found.append((lateral, src, dst, t))
+        found.sort(key=lambda item: item[0])
+        return [(src, dst, t, lateral) for lateral, src, dst, t in found]
+
+    def _path_along_edge(
+        self, src: GraphNode, dst: GraphNode, target: GraphNode
+    ) -> List[int]:
+        """src→dst 를 끝까지 간 다음 target 까지 가는 노드 id.
+
+        뒤에 있는 src 로 후진하지 않는다. 단방향이면 이 방향만 존재한다.
+        """
+        if dst.id == target.id:
+            return [src.id, dst.id]
+        tail = _shortest_path(self.graph.adjacency, dst.id, target.id)
+        if not tail:
+            return []
+        return [src.id] + tail
+
+    def _route_resume_cost(
+        self, path_ids: List[int], x: float, y: float
+    ) -> float:
+        if len(path_ids) < 2:
+            node = self.graph.nodes_by_id[path_ids[0]]
+            return math.hypot(node.x - x, node.y - y)
+        src = self.graph.nodes_by_id[path_ids[0]]
+        dst = self.graph.nodes_by_id[path_ids[1]]
+        _t, _lat, qx, qy = self._project_point_on_segment(
+            x, y, src.x, src.y, dst.x, dst.y
+        )
+        cost = math.hypot(dst.x - qx, dst.y - qy)
+        for left_id, right_id in zip(path_ids[1:-1], path_ids[2:]):
+            left = self.graph.nodes_by_id[left_id]
+            right = self.graph.nodes_by_id[right_id]
+            cost += math.hypot(right.x - left.x, right.y - left.y)
+        return cost
+
+    def _waypoints_from_ids(
+        self, path_ids: List[int], target: GraphNode
+    ) -> List[GraphNode]:
+        waypoints = [
+            self.graph.nodes_by_id[nid]
+            for nid in path_ids
+            if nid in self.graph.nodes_by_id
+        ]
+        if not waypoints or waypoints[-1].name != target.name:
+            waypoints.append(target)
+        return waypoints
+
     def _plan_waypoints(self, target: GraphNode) -> List[GraphNode]:
         if not _use_graph_path():
             return [target]
@@ -513,10 +592,30 @@ class LocalNavBridge(Node):
         if pose is None:
             self.get_logger().error("TF unavailable; refuse to move")
             return []
+        px = pose.pose.position.x
+        py = pose.pose.position.y
 
-        start_id = self._nearest_node_id(
-            pose.pose.position.x, pose.pose.position.y
-        )
+        # 엣지 위에 있으면 가까운 노드가 아니라 그 엣지를 첫 구간으로 쓴다.
+        # 단방향에서 앞 노드가 더 가까워도 뒤로 돌아가지 않고 앞으로 이어 간다.
+        best_ids: Optional[List[int]] = None
+        best_cost = math.inf
+        best_edge = ""
+        for src, dst, _t, _lat in self._edges_under_robot(px, py):
+            path_ids = self._path_along_edge(src, dst, target)
+            if not path_ids:
+                continue
+            cost = self._route_resume_cost(path_ids, px, py)
+            if cost < best_cost:
+                best_cost = cost
+                best_ids = path_ids
+                best_edge = f"{src.name}->{dst.name}"
+        if best_ids:
+            waypoints = self._waypoints_from_ids(best_ids, target)
+            names = " -> ".join(node.name for node in waypoints)
+            self.get_logger().info(f"resume on edge {best_edge}: {names}")
+            return waypoints
+
+        start_id = self._nearest_node_id(px, py)
         if start_id is None:
             self.get_logger().error(
                 "no graph node within "
@@ -533,14 +632,7 @@ class LocalNavBridge(Node):
             )
             return []
 
-        waypoints = [
-            self.graph.nodes_by_id[nid]
-            for nid in path_ids
-            if nid in self.graph.nodes_by_id
-        ]
-        if not waypoints or waypoints[-1].name != target.name:
-            waypoints.append(target)
-
+        waypoints = self._waypoints_from_ids(path_ids, target)
         if len(waypoints) > 1:
             names = " -> ".join(n.name for n in waypoints)
             self.get_logger().info(f"graph route: {names}")
@@ -719,6 +811,10 @@ class LocalNavBridge(Node):
                 self._publish_zero_cmd_vel()
                 last_mag = 0.0
                 settle = 0
+                # 위치 정지·물리 비상정지로 멈춰 있는 동안은 타임아웃으로
+                # 실패(이후 home 복귀) 처리하지 않는다.
+                if self._io_estop_engaged or self._localization_hold:
+                    deadline = time.time() + GOAL_TIMEOUT_SEC
                 time.sleep(period)
                 continue
 
@@ -1284,21 +1380,44 @@ class LocalNavBridge(Node):
         else:
             self.get_logger().info("hardware emergency stop released: resuming")
 
+    def _on_localization_hold(self, msg: Bool) -> None:
+        held = bool(msg.data)
+        if held == self._localization_hold:
+            return
+        self._localization_hold = held
+        self._localization_hold_time = time.time()
+        if held:
+            self._publish_zero_cmd_vel()
+            self.get_logger().warn(
+                "localization hold: pausing until the score recovers"
+            )
+        else:
+            self.get_logger().info("localization hold released: resuming route")
+
     def _on_localization_ready(self, msg: Bool) -> None:
         self._localization_ready = bool(msg.data)
         if not self._localization_ready:
             self._publish_zero_cmd_vel()
 
     def _motion_held(self) -> bool:
-        """주행을 잠시 멈춰야 하는 상태인지. 전방 장애물과 물리 비상정지를 함께 본다.
+        """주행을 잠시 멈춰야 하는 상태인지.
 
-        둘 다 미션을 취소하지 않고 "풀릴 때까지 대기 후 같은 구간 재전송" 으로
-        다루므로 판정을 한군데로 모은다. 해제 직후 유예를 두는 것은 게이트가
-        열리자마자 쌓여 있던 전진 명령으로 튀어나가지 않게 하기 위해서다.
+        전방 장애물, 물리 비상정지, 위치 점수 일시정지를 본다. 셋 다 미션을
+        취소하지 않고 풀릴 때까지 기다린 뒤 같은 구간을 다시 보낸다.
+        해제 직후 유예는 게이트가 열리자마자 쌓여 있던 전진 명령으로
+        튀어나가지 않게 하기 위해서다.
         """
-        if self._obstacle_blocked or self._io_estop_engaged:
+        if (
+            self._obstacle_blocked
+            or self._io_estop_engaged
+            or self._localization_hold
+        ):
             return True
-        recent = max(self._obstacle_blocked_time, self._io_estop_time)
+        recent = max(
+            self._obstacle_blocked_time,
+            self._io_estop_time,
+            self._localization_hold_time,
+        )
         return (time.time() - recent) < OBSTACLE_GRACE_SEC
 
     def _on_cancel(self, _msg: Empty) -> None:
@@ -1478,9 +1597,12 @@ class LocalNavBridge(Node):
 
             blocked = self._motion_held()
             if blocked:
-                reason = (
-                    "emergency stop" if self._io_estop_engaged else "front obstacle"
-                )
+                if self._localization_hold:
+                    reason = "localization hold"
+                elif self._io_estop_engaged:
+                    reason = "emergency stop"
+                else:
+                    reason = "front obstacle"
                 # 비상정지는 사람이 풀어줄 때까지 기다려야 하므로 남은 시간을
                 # 계속 밀어준다. 장애물처럼 한 번만 연장하면 버튼을 오래 잡고
                 # 있을 때 타임아웃으로 실패 처리된다.
@@ -1494,11 +1616,15 @@ class LocalNavBridge(Node):
                 while (
                     rclpy.ok()
                     and not self._cancel_requested
-                    and (self._obstacle_blocked or self._io_estop_engaged)
+                    and (
+                        self._obstacle_blocked
+                        or self._io_estop_engaged
+                        or self._localization_hold
+                    )
                 ):
                     self._publish_zero_cmd_vel()
                     time.sleep(0.1)
-                    if self._io_estop_engaged:
+                    if self._io_estop_engaged or self._localization_hold:
                         continue
                     if time.time() >= deadline:
                         break
@@ -1512,7 +1638,11 @@ class LocalNavBridge(Node):
                 while time.time() < settle_until:
                     if self._cancel_requested:
                         return None, deadline
-                    if self._obstacle_blocked or self._io_estop_engaged:
+                    if (
+                        self._obstacle_blocked
+                        or self._io_estop_engaged
+                        or self._localization_hold
+                    ):
                         break
                     self._publish_zero_cmd_vel()
                     time.sleep(0.1)
@@ -1809,12 +1939,17 @@ class LocalNavBridge(Node):
                 return None
             # 전방 장애물 차단 중이면 FollowPath 를 즉시 취소해, 게이트가
             # 잠깐 열리는 순간 돌진하지 않게 한다.
-            if self._obstacle_blocked:
+            if self._obstacle_blocked or self._localization_hold:
                 self._cancel_current_goal(wait_for_result=True)
                 self._wait_future(result_future, 1.0)
                 self._publish_zero_cmd_vel()
+                reason = (
+                    "localization hold"
+                    if self._localization_hold
+                    else "front obstacle"
+                )
                 self.get_logger().info(
-                    "front obstacle blocked during FollowPath; cancel & hold"
+                    f"{reason} during FollowPath; cancel & hold"
                 )
                 return GoalStatus.STATUS_ABORTED
             if target is not None:

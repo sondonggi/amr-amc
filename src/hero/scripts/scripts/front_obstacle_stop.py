@@ -5,6 +5,7 @@ Subscribes:
   /cmd_vel           (geometry_msgs/Twist) raw velocity command
   /scan              (sensor_msgs/LaserScan) front obstacle source
   /io/estop_engaged  (std_msgs/Bool)       물리 비상정지 버튼 (amr_io/estop)
+  /localization_hold (std_msgs/Bool)       위치 점수 일시정지 (미션은 유지)
 
 Publishes:
   /cmd_vel_safe (geometry_msgs/Twist)  gated velocity command to motor driver
@@ -138,6 +139,12 @@ class FrontObstacleStop(Node):
         self.create_subscription(
             Bool, "io/estop_engaged", self._on_estop_engaged, _latched_qos()
         )
+        # 위치 점수가 나쁠 때의 일시정지. 비상정지와 같이 속도를 모두 막지만
+        # 미션은 취소하지 않는다. 해제되면 마지막 cmd_vel 을 다시 통과시킨다.
+        self.localization_hold = False
+        self.create_subscription(
+            Bool, "localization_hold", self._on_localization_hold, _latched_qos()
+        )
 
         self.blocked = False
         self.nearest_front: Optional[float] = None
@@ -176,7 +183,7 @@ class FrontObstacleStop(Node):
     def _filtered_cmd(self, msg: Twist) -> Twist:
         # 비상정지가 최우선이다. 장애물 차단과 달리 제자리 회전도 허용하지 않고
         # 모든 성분을 0 으로 만든다.
-        if self.estop_engaged:
+        if self.estop_engaged or self.localization_hold:
             return Twist()
         if not self.detection_enabled or not self.blocked:
             return msg
@@ -206,6 +213,17 @@ class FrontObstacleStop(Node):
             self.get_logger().warn("EMERGENCY STOP: cmd_vel gate closed")
         else:
             self.get_logger().info("emergency stop released: cmd_vel gate open")
+
+    def _on_localization_hold(self, msg: Bool) -> None:
+        held = bool(msg.data)
+        if held == self.localization_hold:
+            return
+        self.localization_hold = held
+        if held:
+            self.cmd_pub.publish(Twist())
+            self.get_logger().warn("localization hold: cmd_vel gate closed")
+        else:
+            self.get_logger().info("localization hold released: cmd_vel gate open")
 
     def _on_detection_enabled(self, msg: Bool) -> None:
         enabled = bool(msg.data)
@@ -416,7 +434,7 @@ class FrontObstacleStop(Node):
 
     def _on_timer(self) -> None:
         try:
-            if self.estop_engaged:
+            if self.estop_engaged or self.localization_hold:
                 self.cmd_pub.publish(Twist())
                 return
 
