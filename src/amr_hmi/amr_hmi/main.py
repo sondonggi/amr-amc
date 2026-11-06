@@ -1179,6 +1179,8 @@ class AmrHmiWindow(QMainWindow):
         self.setWindowTitle('AMR HMI')
         self.resize(800, 480)
         self.setMinimumSize(800, 480)
+        self._last_banner_state = ''
+        self._last_banner_text = ''
 
         self._build_ui()
         self.reload_graph()
@@ -1198,8 +1200,6 @@ class AmrHmiWindow(QMainWindow):
         self.alarm_timer = QTimer(self)
         self.alarm_timer.timeout.connect(self._refresh_alarm_status)
         self.alarm_timer.start(ALARM_REFRESH_MS)
-        self._last_banner_state = ''
-        self._last_banner_text = ''
 
         self.error_timer = QTimer(self)
         self.error_timer.timeout.connect(self._drain_error_events)
@@ -2995,10 +2995,12 @@ class AmrHmiWindow(QMainWindow):
             banner_text = '정상'
             banner_state = ''
 
-        if banner_text != self._last_banner_text:
+        if getattr(self, 'alarm_banner', None) is None:
+            return
+        if banner_text != getattr(self, '_last_banner_text', ''):
             self.alarm_banner.setText(banner_text)
             self._last_banner_text = banner_text
-        if banner_state != self._last_banner_state:
+        if banner_state != getattr(self, '_last_banner_state', ''):
             self.alarm_banner.setProperty('state', banner_state)
             self.alarm_banner.style().unpolish(self.alarm_banner)
             self.alarm_banner.style().polish(self.alarm_banner)
