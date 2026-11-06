@@ -131,6 +131,16 @@ def default_graph_path() -> Path:
     return hero_config_dir() / 'local_graph.json'
 
 
+def default_bell_map_path() -> Path:
+    env_path = os.environ.get('HERO_BELL_MAP')
+    if env_path:
+        return Path(env_path)
+    try:
+        return Path(get_package_share_directory('bell_call')) / 'config' / 'bell_map.yaml'
+    except PackageNotFoundError:
+        return workspace_dir() / 'src' / 'bell_call' / 'config' / 'bell_map.yaml'
+
+
 def default_map_yaml_path() -> Path:
     env_path = os.environ.get('HERO_MAP_YAML')
     if env_path:
@@ -1536,14 +1546,28 @@ class AmrHmiWindow(QMainWindow):
         self.seq_bell_list.blockSignals(True)
         self.seq_bell_list.clear()
         stations = self._sorted_nodes(self._station_nodes())
+        listed = set()
         for node in stations:
             name = str(node.get('name', ''))
+            listed.add(name)
             count = len(self._sequences.get(name, []))
             suffix = f'  ({count}개)' if count else '  (미설정)'
             item = QListWidgetItem(f'{name}{suffix}')
             item.setData(Qt.UserRole, name)
             self.seq_bell_list.addItem(item)
             if name == prev:
+                self.seq_bell_list.setCurrentItem(item)
+        orphan_keys = [
+            key for key in self._sequences
+            if key and key not in listed
+        ]
+        orphan_keys.sort(key=natural_name_key)
+        for key in orphan_keys:
+            count = len(self._sequences.get(key, []))
+            item = QListWidgetItem(f'{key}  (없는 노드, {count}개)')
+            item.setData(Qt.UserRole, key)
+            self.seq_bell_list.addItem(item)
+            if key == prev:
                 self.seq_bell_list.setCurrentItem(item)
         self.seq_bell_list.blockSignals(False)
 
@@ -1663,8 +1687,10 @@ class AmrHmiWindow(QMainWindow):
         if not hasattr(self, 'seq_edit_list'):
             return
         self.seq_edit_list.clear()
+        valid_names = self._node_names() if hasattr(self, 'nodes') else set()
         for i, name in enumerate(self._seq_edit_steps):
-            self.seq_edit_list.addItem(QListWidgetItem(f'{i + 1}. {name}'))
+            suffix = '  (없는 노드)' if name not in valid_names else ''
+            self.seq_edit_list.addItem(QListWidgetItem(f'{i + 1}. {name}{suffix}'))
 
     def _update_seq_edit_ui(self) -> None:
         if not hasattr(self, 'seq_save_btn'):
@@ -2624,6 +2650,11 @@ class AmrHmiWindow(QMainWindow):
             self.map_widget.set_graph(self.nodes, self.edges)
             self._set_label_text(self.node_count_label, f'{len(self.nodes)}')
             self._log(f'목적지 {len(self.nodes)}개 로드')
+            problems = self._graph_integrity_problems()
+            if problems:
+                preview = ' / '.join(text for _kind, text in problems[:3])
+                extra = f' 외 {len(problems) - 3}건' if len(problems) > 3 else ''
+                self._log(f'그래프 검사: {preview}{extra}', alarm=True)
         except Exception as e:
             self.nodes = []
             self.edges = []
@@ -3378,6 +3409,7 @@ class AmrHmiWindow(QMainWindow):
             if e.get('from_node_id') != node_id and e.get('to_node_id') != node_id
         ]
         removed_edges = before_edges - len(self.edges)
+        self._drop_node_from_sequences(name)
         try:
             self._write_graph()
         except Exception as e:
@@ -3680,7 +3712,243 @@ class AmrHmiWindow(QMainWindow):
         self.y_spin.setValue(pose['y'])
         self.yaw_spin.setValue(pose['yaw'])
 
+    def _node_names(self) -> set:
+        return {
+            str(node.get('name', '')).strip()
+            for node in self.nodes
+            if str(node.get('name', '')).strip()
+        }
+
+    def _node_ids(self) -> set:
+        ids = set()
+        for node in self.nodes:
+            if node.get('id') is None:
+                continue
+            try:
+                ids.add(int(node.get('id')))
+            except (TypeError, ValueError):
+                continue
+        return ids
+
+    def _node_name_by_id(self) -> Dict[int, str]:
+        result: Dict[int, str] = {}
+        for node in self.nodes:
+            if node.get('id') is None:
+                continue
+            name = str(node.get('name', '')).strip()
+            if not name:
+                continue
+            try:
+                result[int(node.get('id'))] = name
+            except (TypeError, ValueError):
+                continue
+        return result
+
+    def _graph_adjacency(self) -> Dict[int, set]:
+        ids = self._node_ids()
+        adj: Dict[int, set] = {node_id: set() for node_id in ids}
+        for edge in self.edges:
+            try:
+                start = int(edge.get('from_node_id'))
+                end = int(edge.get('to_node_id'))
+            except (TypeError, ValueError):
+                continue
+            if start not in ids or end not in ids:
+                continue
+            adj[start].add(end)
+            if edge_is_bidirectional(edge):
+                adj[end].add(start)
+        return adj
+
+    def _has_graph_route(self, from_name: str, to_name: str) -> bool:
+        if from_name == to_name:
+            return True
+        name_to_id: Dict[str, int] = {}
+        for node_id, name in self._node_name_by_id().items():
+            name_to_id.setdefault(name, node_id)
+        start = name_to_id.get(from_name)
+        goal = name_to_id.get(to_name)
+        if start is None or goal is None:
+            return False
+        adj = self._graph_adjacency()
+        seen = {start}
+        queue = [start]
+        for current in queue:
+            if current == goal:
+                return True
+            for nxt in adj.get(current, ()):
+                if nxt not in seen:
+                    seen.add(nxt)
+                    queue.append(nxt)
+        return False
+
+    def _load_bell_destinations(self) -> Dict[str, str]:
+        path = default_bell_map_path()
+        if not path.is_file():
+            return {}
+        try:
+            import yaml  # type: ignore
+            data = yaml.safe_load(path.read_text(encoding='utf-8'))
+        except Exception:
+            return {}
+        bells = data.get('bells') if isinstance(data, dict) else None
+        if not isinstance(bells, dict):
+            return {}
+        result: Dict[str, str] = {}
+        for bell_id, station in bells.items():
+            name = str(station or '').strip()
+            if name:
+                result[str(bell_id).strip()] = name
+        return result
+
+    def _graph_integrity_problems(self) -> List[Tuple[str, str]]:
+        problems: List[Tuple[str, str]] = []
+        names = self._node_names()
+        ids = self._node_ids()
+        id_to_name = self._node_name_by_id()
+        seen_names: Dict[str, int] = {}
+        for node in self.nodes:
+            name = str(node.get('name', '')).strip()
+            if not name:
+                problems.append(('dup_name', '이름이 비어 있는 노드가 있습니다'))
+                continue
+            seen_names[name] = seen_names.get(name, 0) + 1
+        for name, count in seen_names.items():
+            if count > 1:
+                problems.append(('dup_name', f"노드 이름 '{name}' 이 {count}개입니다"))
+
+        for edge in self.edges:
+            try:
+                start = int(edge.get('from_node_id'))
+                end = int(edge.get('to_node_id'))
+            except (TypeError, ValueError):
+                problems.append(('edge', f"엣지 id={edge.get('id')} 의 노드 id가 잘못되었습니다"))
+                continue
+            missing = []
+            if start not in ids:
+                missing.append(str(start))
+            if end not in ids:
+                missing.append(str(end))
+            if missing:
+                problems.append((
+                    'edge',
+                    f"엣지 {id_to_name.get(start, start)} → "
+                    f"{id_to_name.get(end, end)} 의 노드가 없습니다",
+                ))
+
+        for key, steps in (self._sequences or {}).items():
+            if key not in names:
+                problems.append(('seq_orphan', f"시퀀스 키 '{key}' 에 해당하는 노드가 없습니다"))
+            for step in steps:
+                if step not in names:
+                    problems.append((
+                        'seq_step',
+                        f"시퀀스 '{key}' 의 경유점 '{step}' 이 없습니다",
+                    ))
+            valid_steps = [step for step in steps if step in names]
+            for start_name, end_name in zip(valid_steps, valid_steps[1:]):
+                if not self._has_graph_route(start_name, end_name):
+                    problems.append((
+                        'route',
+                        f"시퀀스 '{key}': '{start_name}' → '{end_name}' 경로가 없습니다",
+                    ))
+
+        for bell_id, station in self._load_bell_destinations().items():
+            if station not in names:
+                problems.append((
+                    'bell',
+                    f"호출벨 {bell_id} 목적지 '{station}' 노드가 없습니다",
+                ))
+        return problems
+
+    def _drop_broken_sequences(self) -> List[str]:
+        names = self._node_names()
+        dropped: List[str] = []
+        updated: Dict[str, List[str]] = {}
+        for key, steps in (self._sequences or {}).items():
+            if key not in names:
+                dropped.append(key)
+                continue
+            kept = [step for step in steps if step in names]
+            if len(kept) != len(steps):
+                dropped.append(key)
+            if kept:
+                updated[key] = kept
+            elif key not in dropped:
+                dropped.append(key)
+        self._sequences = updated
+        self._extra_graph_keys['sequences'] = self._sequences
+        if self._seq_edit_station and self._seq_edit_station not in self._sequences:
+            self._seq_edit_steps = []
+            self._seq_edit_dirty = False
+        elif self._seq_edit_station:
+            self._seq_edit_steps = list(self._sequences.get(self._seq_edit_station, []))
+        return dropped
+
+    def _drop_node_from_sequences(self, name: str) -> None:
+        if not name:
+            return
+        updated: Dict[str, List[str]] = {}
+        for key, steps in (self._sequences or {}).items():
+            if key == name:
+                continue
+            kept = [step for step in steps if step != name]
+            if kept:
+                updated[key] = kept
+        self._sequences = updated
+        self._extra_graph_keys['sequences'] = self._sequences
+        if self._seq_edit_station == name:
+            self._seq_edit_station = None
+            self._seq_edit_steps = []
+            self._seq_edit_dirty = False
+        else:
+            self._seq_edit_steps = [
+                step for step in self._seq_edit_steps if step != name
+            ]
+
+    def _confirm_graph_integrity(self) -> bool:
+        problems = self._graph_integrity_problems()
+        if not problems:
+            return True
+        drop_kinds = {'seq_orphan', 'seq_step'}
+        droppable = [text for kind, text in problems if kind in drop_kinds]
+        others = [text for kind, text in problems if kind not in drop_kinds]
+        if droppable:
+            body = '없는 노드를 가리키는 시퀀스가 있습니다.\n\n' + '\n'.join(
+                f'· {text}' for text in droppable[:12]
+            )
+            if len(droppable) > 12:
+                body += f'\n· 외 {len(droppable) - 12}건'
+            body += '\n\n깨진 시퀀스를 지우고 저장할까요?'
+            reply = QMessageBox.question(
+                self,
+                '그래프 검사',
+                body,
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if reply != QMessageBox.Yes:
+                return False
+            dropped = self._drop_broken_sequences()
+            if dropped:
+                self._log('깨진 시퀀스 삭제: ' + ', '.join(dropped))
+            problems = self._graph_integrity_problems()
+            others = [text for kind, text in problems if kind not in drop_kinds]
+            droppable = [text for kind, text in problems if kind in drop_kinds]
+        leftover = others + droppable
+        if leftover:
+            body = '저장할 수 없습니다. 아래를 고친 뒤 다시 저장하세요.\n\n' + '\n'.join(
+                f'· {text}' for text in leftover[:12]
+            )
+            if len(leftover) > 12:
+                body += f'\n· 외 {len(leftover) - 12}건'
+            QMessageBox.warning(self, '그래프 검사', body)
+            return False
+        return True
+
     def _write_graph(self) -> None:
+        if not self._confirm_graph_integrity():
+            raise ValueError('그래프 검사를 통과하지 못해 저장하지 않았습니다.')
         try:
             with self.graph_path.open('r') as f:
                 existing = json.load(f)

@@ -66,6 +66,7 @@ class CallManagerNode(Node):
         self.retries = 0
         self._serve_started = 0.0
         self._paused = False            # 비상정지로 보류된 상태
+        self._hold_after_fail = False   # 주행 실패 후 리셋 전 다음 미션 금지
         self._last_nav = ST_IDLE
         self._external_move = False     # HMI가 /goal_node 로 보낸 수동 이동
 
@@ -135,6 +136,7 @@ class CallManagerNode(Node):
         station = (msg.data or "").strip()
         if station == "all":
             self.queue.clear()
+            self._hold_after_fail = False
             if self.state in (ST_NAVIGATING, ST_SERVING, ST_RETURNING):
                 self._cancel_current()
             else:
@@ -185,6 +187,7 @@ class CallManagerNode(Node):
             self._external_move = False
             if self.state in (ST_NAVIGATING, ST_RETURNING):
                 self._on_nav_failed()
+            return                              # 실패 중에는 다음 미션을 끼워 넣지 않음
         elif nav == "canceled":
             # 주행 취소: 현재 미션만 버린다. 대기열 전체 폐기는 /call_cancel all.
             self._external_move = False
@@ -211,14 +214,20 @@ class CallManagerNode(Node):
                 self._publish_queue()
             return                              # 자동 디스패치 금지
         elif nav == "idle":
-            # 비상정지 해제 등으로 navi가 idle 복귀 -> 보류된 호출 재개
+            # 비상정지 해제: 보류된 호출 재개. 실패 리셋: 대기로만 두고 자동 출발하지 않음.
             if self._paused:
                 self._paused = False
                 self.get_logger().info("정지 해제 — 호출 재개")
+            elif self._hold_after_fail:
+                self._hold_after_fail = False
+                self.get_logger().info("실패 리셋 — 대기, 호출은 유지")
+                return
             else:
                 return
         elif nav == "navigating":
             # HMI 수동 이동 중이면 대기 큐를 끼워 넣지 않는다.
+            if self._hold_after_fail:
+                self._hold_after_fail = False
             return
         self._try_dispatch()
 
@@ -313,8 +322,10 @@ class CallManagerNode(Node):
             self._publish_queue()
 
     def _try_dispatch(self):
-        if self._paused:
-            return                              # 비상정지 보류 중
+        if self._paused or self._hold_after_fail:
+            return                              # 비상정지/실패 보류 중
+        if self._last_nav in ("failed", "estoped"):
+            return                              # 실패·비상정지 표시 중에는 출발하지 않음
         if self._external_move or self._last_nav == ST_NAVIGATING:
             return                              # HMI 수동 이동 중이면 끼워 넣지 않음
         # 진행/서빙/복귀 중이면 새로 디스패치하지 않는다.
@@ -342,12 +353,17 @@ class CallManagerNode(Node):
             # 재시도는 카운트를 보존해야 하므로 _send_goal 직접 호출
             self._send_goal(self.current)
             return
-        self.get_logger().error(f"이동 실패 '{self.current}' — 미션 중단")
+        self.get_logger().error(
+            f"이동 실패 '{self.current}' — 미션 보류, 리셋 전까지 다음 호출 금지"
+        )
+        failed_mission = self._mission
         self._clear_mission()
         self.current = None
         self.state = ST_IDLE
+        if failed_mission and failed_mission not in self.queue:
+            self.queue.insert(0, failed_mission)
+        self._hold_after_fail = True
         self._publish_queue()
-        self._try_dispatch()
 
     def _complete_current(self, reason: str):
         """현재 서빙 스텝 완료. 다음 스텝이 있으면 이동, 없으면 다음 미션 또는 대기."""
