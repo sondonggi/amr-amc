@@ -4,6 +4,7 @@ import json
 import math
 import os
 import queue
+import re
 import shlex
 import signal
 import shutil
@@ -47,6 +48,8 @@ from amr_hmi.error_events import (
 from PyQt5.QtCore import QObject, QPointF, QProcess, QRectF, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor, QImage, QPainter, QPen, QPixmap, QPolygonF
 from PyQt5.QtWidgets import (
+    QAbstractItemView,
+    QAbstractScrollArea,
     QAbstractSpinBox,
     QApplication,
     QComboBox,
@@ -177,6 +180,22 @@ SCAN_OVERLAY_MIN_INTERVAL_SEC = float(
 MAP_OVERLAY_REFRESH_MS = int(os.environ.get('HERO_HMI_MAP_REFRESH_MS', '2000'))
 
 
+_NAME_CHUNK_RE = re.compile(r'(\d+)')
+
+
+def natural_name_key(name: Any) -> tuple:
+    """이름 정렬 키. T1, T2, T10 / 1.1, 1.2, 1.10 순으로 본다."""
+    chunks = []
+    for part in _NAME_CHUNK_RE.split(str(name or '').strip()):
+        if not part:
+            continue
+        if part.isdigit():
+            chunks.append((1, int(part)))
+        else:
+            chunks.append((0, part.casefold()))
+    return tuple(chunks)
+
+
 def _parse_map_node_names(raw: str) -> Optional[set]:
     """'1,2,3' 형태를 집합으로. 빈 값이면 None(=전체 표시)."""
     names = {part.strip() for part in raw.split(',') if part.strip()}
@@ -219,6 +238,8 @@ class HmiRosNode(Node):
             Bool, 'emergency_stop', latched_qos()
         )
         self.cancel_pub = self.create_publisher(Empty, 'navigation_cancel', 10)
+        self.reset_pub = self.create_publisher(Empty, 'navigation_reset', 10)
+        self.call_cancel_pub = self.create_publisher(String, 'call_cancel', 10)
         self.initial_pose_pub = self.create_publisher(
             PoseWithCovarianceStamped, 'initialpose', 10
         )
@@ -626,6 +647,17 @@ class HmiRosNode(Node):
     def cancel_navigation(self) -> None:
         self.cancel_pub.publish(Empty())
         self.get_logger().info('HMI navigation cancel published')
+
+    def reset_navigation(self) -> None:
+        self.reset_pub.publish(Empty())
+        self.get_logger().info('HMI navigation reset published')
+
+    def cancel_all_missions(self) -> None:
+        cancel = String()
+        cancel.data = 'all'
+        self.call_cancel_pub.publish(cancel)
+        self.cancel_pub.publish(Empty())
+        self.get_logger().info('HMI cancel all missions published')
 
     def publish_initial_pose(self, x: float, y: float, yaw: float) -> None:
         msg = PoseWithCovarianceStamped()
@@ -1102,6 +1134,7 @@ class AmrHmiWindow(QMainWindow):
         # ---- 시퀀스 편집(호출벨별 경유점 정의) 상태 --------------------
         # 시퀀스 탭은 "실행"이 아니라 호출벨(스테이션)별 경유점 순서를 정의/저장
         # 하는 편집기다. 실제 주행/작업완료는 홈탭(호출벨 흐름)에서 처리한다.
+        # 자동 복귀는 없다. 복귀가 필요하면 시퀀스 끝에 T1/T2 등을 넣는다.
         # 저장 형식: local_graph.json 의 "sequences" 키
         #   { "1": ["1-1","1-2","1"], "2": [...] }  (값=노드 이름 순서 목록)
         self._sequences: Dict[str, List[str]] = {}   # 스테이션 -> 경유점 이름 순서
@@ -1212,15 +1245,11 @@ class AmrHmiWindow(QMainWindow):
         header.addWidget(title)
         header.addStretch(1)
 
-        self.pill_mode = QLabel('모드: HMI')
-        self.pill_mode.setObjectName('Pill')
-        self.pill_goal = QLabel('목표 -')
-        self.pill_goal.setObjectName('Pill')
         self.pill_loc = QLabel('위치인식 확인중')
         self.pill_loc.setObjectName('Pill')
         self.pill_obstacle = QLabel('장애물 확인중')
         self.pill_obstacle.setObjectName('Pill')
-        for pill in (self.pill_mode, self.pill_goal, self.pill_loc, self.pill_obstacle):
+        for pill in (self.pill_loc, self.pill_obstacle):
             header.addWidget(pill)
 
         # E-stop lives in the header so it is reachable from every tab.
@@ -1299,11 +1328,22 @@ class AmrHmiWindow(QMainWindow):
         top_toggle_row.addWidget(self.obstacle_disable_button, stretch=1)
         right_layout.addLayout(top_toggle_row)
 
+        state_row = QHBoxLayout()
+        state_row.setSpacing(6)
         self.state_label = QLabel('대기')
         self.state_label.setObjectName('StateBig')
         self.state_label.setAlignment(Qt.AlignCenter)
-        self.state_label.setFixedHeight(32)
-        right_layout.addWidget(self.state_label)
+        self.state_label.setWordWrap(True)
+        self.state_label.setMinimumHeight(40)
+        state_row.addWidget(self.state_label, stretch=1)
+        self.nav_reset_btn = QPushButton('리셋')
+        self.nav_reset_btn.setObjectName('StatusResetButton')
+        self.nav_reset_btn.setFixedSize(88, 40)
+        self.nav_reset_btn.setToolTip('실패 표시를 지우고 대기로 돌립니다')
+        self.nav_reset_btn.clicked.connect(self.reset_nav_failure)
+        self.nav_reset_btn.setVisible(False)
+        state_row.addWidget(self.nav_reset_btn)
+        right_layout.addLayout(state_row)
 
         # 호출벨 대기열/서빙 상태 표시
         self.call_queue_label = QLabel('호출 없음')
@@ -1353,24 +1393,21 @@ class AmrHmiWindow(QMainWindow):
         station_scroll.setWidgetResizable(True)
         station_scroll.setFrameShape(QFrame.NoFrame)
         station_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        station_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         station_scroll.setWidget(station_box)
         right_layout.addWidget(station_scroll, stretch=1)
 
-        # 출발 / 이동 취소 (한 줄 배치) — 항상 하단 고정
-        depart_row = QHBoxLayout()
-        depart_row.setSpacing(14)
-        depart_row.setContentsMargins(0, 0, 0, 0)
         self.depart_button = QPushButton('출발')
         self.depart_button.setObjectName('PrimaryButton')
-        self.depart_button.setFixedHeight(35)
+        self.depart_button.setFixedHeight(44)
         self.depart_button.clicked.connect(self.depart_selected_goal)
+        right_layout.addWidget(self.depart_button)
+
         self.cancel_button = QPushButton('이동 취소')
         self.cancel_button.setObjectName('SecondaryButton')
-        self.cancel_button.setFixedHeight(35)
+        self.cancel_button.setFixedHeight(72)
         self.cancel_button.clicked.connect(self.cancel_navigation)
-        depart_row.addWidget(self.depart_button, stretch=2)
-        depart_row.addWidget(self.cancel_button, stretch=1)
-        right_layout.addLayout(depart_row)
+        right_layout.addWidget(self.cancel_button)
 
         # 작업 완료: 크고 명확하게(단독 라인). 항상 하단 고정.
         self.complete_button = QPushButton('작업 완료')
@@ -1398,7 +1435,7 @@ class AmrHmiWindow(QMainWindow):
         bell_layout.setContentsMargins(10, 10, 10, 10)
         bell_layout.setSpacing(8)
         bell_layout.addWidget(self._title('호출벨 선택'))
-        self.seq_bell_list = QListWidget()
+        self.seq_bell_list = self._configure_scroll_list(QListWidget())
         self.seq_bell_list.itemSelectionChanged.connect(self._on_seq_bell_selected)
         bell_layout.addWidget(self.seq_bell_list, stretch=1)
         bell_hint = QLabel('호출벨(스테이션)을 선택해\n경유점 순서를 정의합니다.')
@@ -1414,7 +1451,7 @@ class AmrHmiWindow(QMainWindow):
         palette_layout.setContentsMargins(10, 10, 10, 10)
         palette_layout.setSpacing(8)
         palette_layout.addWidget(self._title('노드 목록'))
-        self.seq_palette_list = QListWidget()
+        self.seq_palette_list = self._configure_scroll_list(QListWidget())
         self.seq_palette_list.itemDoubleClicked.connect(
             lambda _item: self._seq_edit_add()
         )
@@ -1435,12 +1472,12 @@ class AmrHmiWindow(QMainWindow):
         self.seq_edit_title.setObjectName('SectionTitle')
         seq_layout.addWidget(self.seq_edit_title)
 
-        seq_hint = QLabel('현재위치 → (아래 순서) → home 자동복귀. 마지막에 도착 스테이션을 넣으세요.')
+        seq_hint = QLabel('적은 순서만 갑니다. 복귀가 필요하면 마지막에 T1/T2를 넣으세요.')
         seq_hint.setObjectName('HintLabel')
         seq_hint.setWordWrap(True)
         seq_layout.addWidget(seq_hint)
 
-        self.seq_edit_list = QListWidget()
+        self.seq_edit_list = self._configure_scroll_list(QListWidget())
         seq_layout.addWidget(self.seq_edit_list, stretch=1)
 
         edit_row = QHBoxLayout()
@@ -1492,16 +1529,13 @@ class AmrHmiWindow(QMainWindow):
         self._sequences = result
 
     def _populate_seq_bells(self) -> None:
-        """호출벨(스테이션) 목록을 채운다(home 제외). 정의 개수도 표시."""
+        """호출벨(스테이션) 목록을 채운다. home 타입은 제외."""
         if not hasattr(self, 'seq_bell_list'):
             return
         prev = self._seq_edit_station
         self.seq_bell_list.blockSignals(True)
         self.seq_bell_list.clear()
-        stations = [
-            n for n in self._station_nodes()
-            if str(n.get('name', '')).strip().lower() != 'home'
-        ]
+        stations = self._sorted_nodes(self._station_nodes())
         for node in stations:
             name = str(node.get('name', ''))
             count = len(self._sequences.get(name, []))
@@ -1517,7 +1551,7 @@ class AmrHmiWindow(QMainWindow):
         if not hasattr(self, 'seq_palette_list'):
             return
         self.seq_palette_list.clear()
-        for node in self.nodes:
+        for node in self._sorted_nodes():
             name = str(node.get('name', ''))
             if not name:
                 continue
@@ -1631,13 +1665,6 @@ class AmrHmiWindow(QMainWindow):
         self.seq_edit_list.clear()
         for i, name in enumerate(self._seq_edit_steps):
             self.seq_edit_list.addItem(QListWidgetItem(f'{i + 1}. {name}'))
-        # home 복귀는 자동임을 안내(편집 대상 아님)
-        home = next(
-            (n for n in self.nodes
-             if str(n.get('name', '')).strip().lower() == 'home'), None
-        )
-        home_name = str(home.get('name', 'home')) if home else 'home'
-        self.seq_edit_list.addItem(QListWidgetItem(f'↩ {home_name} (자동복귀)'))
 
     def _update_seq_edit_ui(self) -> None:
         if not hasattr(self, 'seq_save_btn'):
@@ -1709,8 +1736,8 @@ class AmrHmiWindow(QMainWindow):
         reset_layout.setSpacing(6)
         reset_layout.addWidget(self._title('알람 리셋'))
         ack_hint = QLabel(
-            '안전 알람과 HMI 비상정지를 해제합니다.\n'
-            '오류 이력과 아직 활성인 오류는 유지됩니다.'
+            '안전 알람, 주행 실패 표시, HMI 비상정지를 해제합니다.\n'
+            '오류 이력은 유지됩니다.'
         )
         ack_hint.setObjectName('HintLabel')
         ack_hint.setAlignment(Qt.AlignCenter)
@@ -1750,9 +1777,9 @@ class AmrHmiWindow(QMainWindow):
         list_layout.addLayout(list_header)
 
         self.manage_list_tabs = QTabWidget()
-        self.destination_list = QListWidget()
+        self.destination_list = self._configure_scroll_list(QListWidget())
         self.destination_list.itemSelectionChanged.connect(self._on_selection_changed)
-        self.edge_list = QListWidget()
+        self.edge_list = self._configure_scroll_list(QListWidget())
         self.manage_list_tabs.addTab(self.destination_list, '목적지')
         self.manage_list_tabs.addTab(self.edge_list, '엣지')
         list_layout.addWidget(self.manage_list_tabs, stretch=1)
@@ -1815,7 +1842,8 @@ class AmrHmiWindow(QMainWindow):
         self.name_edit = QLineEdit()
         self.name_edit.setPlaceholderText('예: home')
         self.type_combo = QComboBox()
-        self.type_combo.addItems(['station', 'waypoint', 'charger', 'pickup', 'drop'])
+        self.type_combo.addItems(['home', 'station', 'waypoint', 'charger', 'pickup', 'drop'])
+        self._configure_scroll_combo(self.type_combo)
         self.x_spin = self._spin()
         self.y_spin = self._spin()
         self.yaw_spin = self._spin(-6.283, 6.283, 3)
@@ -2046,15 +2074,15 @@ class AmrHmiWindow(QMainWindow):
         save_btn.setObjectName('PrimaryButton')
         save_btn.setFixedHeight(40)
         save_btn.clicked.connect(self.save_destination)
-        initial_pose_btn = QPushButton('위치설정')
-        initial_pose_btn.setObjectName('SecondaryButton')
-        initial_pose_btn.setFixedHeight(40)
-        initial_pose_btn.clicked.connect(self.set_initial_pose_from_form)
-        for _btn in (current_btn, save_btn, initial_pose_btn):
+        new_btn = QPushButton('새로 추가')
+        new_btn.setObjectName('SecondaryButton')
+        new_btn.setFixedHeight(40)
+        new_btn.clicked.connect(self._start_new_destination)
+        for _btn in (current_btn, save_btn, new_btn):
             _btn.setMinimumWidth(50)
         edit_buttons.addWidget(current_btn, stretch=1)
         edit_buttons.addWidget(save_btn, stretch=1)
-        edit_buttons.addWidget(initial_pose_btn, stretch=1)
+        edit_buttons.addWidget(new_btn, stretch=1)
         edit_layout.addLayout(edit_buttons)
 
         self.edge_from_combo = QComboBox()
@@ -2067,6 +2095,7 @@ class AmrHmiWindow(QMainWindow):
             combo.setMinimumWidth(40)
             combo.setProperty('compactField', True)
             combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            self._configure_scroll_combo(combo)
 
         # from → to + 방향 + 연결추가 를 한 줄에 (좁은 폭에서도 줄어들도록)
         edge_row = QHBoxLayout()
@@ -2093,6 +2122,7 @@ class AmrHmiWindow(QMainWindow):
         self.home_spawn_combo.setFixedHeight(38)
         self.home_spawn_combo.setMinimumWidth(48)
         self.home_spawn_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self._configure_scroll_combo(self.home_spawn_combo)
         self.home_spawn_btn = QPushButton('스폰')
         self.home_spawn_btn.setObjectName('SecondaryButton')
         self.home_spawn_btn.setFixedHeight(38)
@@ -2100,7 +2130,7 @@ class AmrHmiWindow(QMainWindow):
         self.home_spawn_btn.clicked.connect(self.spawn_from_home)
         spawn_row.addWidget(self.home_spawn_combo, stretch=1)
         spawn_row.addWidget(self.home_spawn_btn)
-        route_layout.addWidget(self._title('스테이션 스폰 (초기 위치 재설정)'))
+        route_layout.addWidget(self._title('홈 스폰 (초기 위치 재설정)'))
         route_layout.addLayout(spawn_row)
         route_layout.addStretch(1)
         right.addWidget(edit_card, stretch=1)
@@ -2131,6 +2161,22 @@ class AmrHmiWindow(QMainWindow):
         label = QLabel(text)
         label.setObjectName('SectionTitle')
         return label
+
+    def _configure_scroll_list(self, widget: QListWidget) -> QListWidget:
+        widget.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        widget.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        widget.setUniformItemSizes(True)
+        widget.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+        widget.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
+        widget.setSizeAdjustPolicy(QAbstractScrollArea.AdjustIgnored)
+        widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        widget.setMinimumHeight(72)
+        return widget
+
+    def _configure_scroll_combo(self, combo: QComboBox) -> None:
+        combo.setMaxVisibleItems(8)
+        combo.view().setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        combo.view().setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
 
     def _apply_dark_theme(self) -> None:
         # Touch-first theme: interactive elements are visually distinct from
@@ -2226,6 +2272,16 @@ class AmrHmiWindow(QMainWindow):
                 border: 2px solid #b91c1c;
                 color: #fca5a5;
             }
+            QPushButton#StatusResetButton {
+                background: #7f1d1d;
+                border: 2px solid #ef4444;
+                color: #fee2e2;
+                font-size: 16px;
+                font-weight: 700;
+            }
+            QPushButton#StatusResetButton:hover {
+                background: #991b1b;
+            }
             QFrame#Card {
                 background: #0f1729;
                 border: 1px solid #1f2a44;
@@ -2309,8 +2365,8 @@ class AmrHmiWindow(QMainWindow):
                 font-size: 16px;
             }
             QComboBox QAbstractItemView::item {
-                min-height: 44px;
-                padding: 6px 10px;
+                min-height: 36px;
+                padding: 4px 10px;
             }
             QDoubleSpinBox::up-button, QDoubleSpinBox::down-button {
                 width: 36px;
@@ -2330,8 +2386,8 @@ class AmrHmiWindow(QMainWindow):
             QListWidget::item {
                 background: transparent;
                 border-radius: 8px;
-                margin: 2px;
-                padding: 12px 10px;
+                margin: 1px;
+                padding: 8px 10px;
                 color: #cbd5e1;
                 font-size: 15px;
             }
@@ -2506,13 +2562,13 @@ class AmrHmiWindow(QMainWindow):
             QDialog { background: #0f1729; }
 
             QScrollBar:vertical {
-                background: transparent;
-                width: 14px;
+                background: #0a1020;
+                width: 18px;
                 margin: 0;
             }
             QScrollBar::handle:vertical {
                 background: #2a3a5e;
-                border-radius: 7px;
+                border-radius: 9px;
                 min-height: 36px;
             }
             QScrollBar::handle:vertical:hover { background: #3f5a8a; }
@@ -2580,7 +2636,7 @@ class AmrHmiWindow(QMainWindow):
 
     def _populate_destinations(self) -> None:
         self.destination_list.clear()
-        for node in self.nodes:
+        for node in self._sorted_nodes():
             wait_sec = float(node.get('wait_sec', 0.0) or 0.0)
             wait_text = f" · 대기 {wait_sec:g}초" if wait_sec > 0.0 else ""
             item = QListWidgetItem(
@@ -2595,7 +2651,14 @@ class AmrHmiWindow(QMainWindow):
             return
         self.edge_list.clear()
         node_by_id = {node.get('id'): node for node in self.nodes}
-        for edge in self.edges:
+        edges = sorted(
+            self.edges,
+            key=lambda edge: (
+                natural_name_key(node_by_id.get(edge.get('from_node_id'), {}).get('name', '')),
+                natural_name_key(node_by_id.get(edge.get('to_node_id'), {}).get('name', '')),
+            ),
+        )
+        for edge in edges:
             start = node_by_id.get(edge.get('from_node_id'), {})
             end = node_by_id.get(edge.get('to_node_id'), {})
             direction = '↔' if edge_is_bidirectional(edge) else '→'
@@ -2615,25 +2678,45 @@ class AmrHmiWindow(QMainWindow):
                 widget.deleteLater()
 
     def _populate_edge_combos(self) -> None:
-        names = [n.get('name', '') for n in self.nodes if n.get('name')]
+        names = [
+            n.get('name', '')
+            for n in self._sorted_nodes()
+            if n.get('name')
+        ]
         for combo in (self.edge_from_combo, self.edge_to_combo):
             combo.clear()
             combo.addItems(names)
 
-    def _station_nodes(self) -> List[Dict[str, Any]]:
-        return [
+    def _sorted_nodes(
+        self, nodes: Optional[List[Dict[str, Any]]] = None
+    ) -> List[Dict[str, Any]]:
+        items = list(self.nodes if nodes is None else nodes)
+        items.sort(key=lambda node: natural_name_key(node.get('name', '')))
+        return items
+
+    def _nodes_of_type(self, *types: str) -> List[Dict[str, Any]]:
+        wanted = {str(t).strip().lower() for t in types}
+        return self._sorted_nodes([
             node for node in self.nodes
-            if node.get('type') == 'station' and node.get('name')
-        ]
+            if str(node.get('type', '')).strip().lower() in wanted
+            and node.get('name')
+        ])
+
+    def _home_nodes(self) -> List[Dict[str, Any]]:
+        return self._nodes_of_type('home')
+
+    def _station_nodes(self) -> List[Dict[str, Any]]:
+        return self._nodes_of_type('station')
 
     def _populate_spawn_combos(self) -> None:
-        names = [n.get('name', '') for n in self._station_nodes()]
+        nodes = self._home_nodes() or self._station_nodes()
+        names = [n.get('name', '') for n in nodes]
         self.home_spawn_combo.clear()
         self.home_spawn_combo.addItems(names)
 
     def _populate_quick_buttons(self) -> None:
         self._clear_layout(self.quick_layout)
-        stations = self._station_nodes()
+        stations = self._home_nodes()
         page_size = self.STATION_PAGE_SIZE
         page_count = max(1, math.ceil(len(stations) / page_size))
         self._station_page = min(self._station_page, page_count - 1)
@@ -2644,7 +2727,7 @@ class AmrHmiWindow(QMainWindow):
         self.station_next_btn.setEnabled(self._station_page < page_count - 1)
 
         if not stations:
-            placeholder = QLabel('등록된 스테이션이 없습니다\n(관리 탭에서 추가)')
+            placeholder = QLabel('등록된 홈이 없습니다\n(관리 탭에서 타입을 home으로 지정, 예: T1)')
             placeholder.setAlignment(Qt.AlignCenter)
             placeholder.setObjectName('HintLabel')
             self.quick_layout.addWidget(placeholder, 0, 0, 1, 2)
@@ -2669,8 +2752,18 @@ class AmrHmiWindow(QMainWindow):
         self._station_page += step
         self._populate_quick_buttons()
 
+    def _mission_blocks_manual_send(self) -> bool:
+        info = self.ros_node.call_info
+        return bool(
+            self.ros_node.nav_state == 'navigating'
+            or info.get('serving')
+            or info.get('moving_to')
+            or info.get('queue')
+        )
+
     def _update_selection_ui(self) -> None:
         navigating = self.ros_node.nav_state == 'navigating'
+        mission_active = self._mission_blocks_manual_send()
         slow_label = '저속 출발' if self.drive_mode == 'manual' else '출발'
         if self.pending_goal_node:
             name = self.pending_goal_node.get('name', '')
@@ -2679,13 +2772,13 @@ class AmrHmiWindow(QMainWindow):
             self.depart_button.setText(f'{slow_label} (목적지 선택)')
         self.depart_button.setEnabled(
             self.pending_goal_node is not None
-            and not navigating
+            and not mission_active
             and not self.localization_alarm_active
             and not self.estop_active
         )
-        self.cancel_button.setEnabled(navigating)
+        self.cancel_button.setEnabled(mission_active)
         self._set_station_buttons_enabled(
-            not navigating
+            not mission_active
             and not self.localization_alarm_active
             and not self.estop_active
         )
@@ -2706,6 +2799,13 @@ class AmrHmiWindow(QMainWindow):
             return
         if self.estop_active:
             QMessageBox.warning(self, '비상정지', '비상정지를 해제한 후 이동하세요.')
+            return
+        if self._mission_blocks_manual_send():
+            QMessageBox.information(
+                self,
+                '이동 취소',
+                '진행 중인 호출이 있습니다. 다른 곳으로 보내려면 먼저 이동 취소를 누르세요.',
+            )
             return
         self.pending_goal_node = node
         self.selected_node = node
@@ -2733,9 +2833,10 @@ class AmrHmiWindow(QMainWindow):
 
     def spawn_from_home(self) -> None:
         name = self.home_spawn_combo.currentText().strip()
-        node = next((n for n in self._station_nodes() if n.get('name') == name), None)
+        candidates = self._home_nodes() or self._station_nodes()
+        node = next((n for n in candidates if n.get('name') == name), None)
         if not node:
-            QMessageBox.information(self, '스폰', '스테이션을 선택하세요.')
+            QMessageBox.information(self, '스폰', '홈을 선택하세요.')
             return
         self.spawn_at_node(node)
 
@@ -2745,17 +2846,32 @@ class AmrHmiWindow(QMainWindow):
         self._release_localization_hold('알람 리셋')
         if self.estop_active:
             self.set_emergency_stop(False)
+        self.reset_nav_failure()
         self._update_alarm_tab()
         self._update_selection_ui()
         self.tabs.setCurrentWidget(self.home_tab)
+
+    def reset_nav_failure(self) -> None:
+        should_log = (
+            self.ros_node.nav_state in ('failed', 'canceled')
+            or bool(self._last_nav_failure_signature)
+        )
+        self.ros_node.reset_navigation()
+        if self._last_nav_failure_signature:
+            self._resolve_error('navigation', code='navigation_failed')
+            self._last_nav_failure_signature = None
+        if should_log:
+            self._log('주행 실패 리셋')
+        self.nav_reset_btn.setVisible(False)
+        self._set_state_label('대기', None)
 
     def _trigger_localization_alarm(self, score: float) -> None:
         if self.localization_alarm_active:
             return
         self.localization_alarm_active = True
         self.pending_goal_node = None
-        # 취소(/navigation_cancel)를 내면 call_manager 가 미션을 버리고 home 을
-        # 보낸다. 속도만 멈추고 목적지는 유지한다.
+        # 취소(/navigation_cancel)를 내면 call_manager 가 미션을 버린다.
+        # 속도만 멈추고 목적지는 유지한다.
         self.ros_node.set_localization_hold(True)
         message = (
             f'NDT score {score:.3f} >= {NDT_ALARM_THRESHOLD:.1f} '
@@ -3035,15 +3151,7 @@ class AmrHmiWindow(QMainWindow):
         self._refresh_mapping_status()
 
     def _refresh_mapping_status(self) -> None:
-        # 매핑 기능 제거됨. 상단 모드 표시(pill)만 갱신한다.
-        if self._nav_running():
-            self._set_pill(self.pill_mode, '모드: 네비', 'ok')
-        else:
-            self._set_pill(self.pill_mode, '모드: HMI', None)
-        if self._watchdog_recovery_active:
-            self._set_pill(self.pill_mode, '모드: 자동복구', 'warn')
-        elif self._watchdog_blocked:
-            self._set_pill(self.pill_mode, '모드: 수동확인', 'estop')
+        return
 
     def _start_process(
         self,
@@ -3318,6 +3426,13 @@ class AmrHmiWindow(QMainWindow):
         if self.estop_active:
             QMessageBox.warning(self, '비상정지', '비상정지를 해제한 후 이동하세요.')
             return
+        if self._mission_blocks_manual_send():
+            QMessageBox.information(
+                self,
+                '이동 취소',
+                '진행 중인 호출이 있습니다. 다른 곳으로 보내려면 먼저 이동 취소를 누르세요.',
+            )
+            return
         self.ros_node.send_goal(goal_name, slow=slow)
         self.last_goal = goal_name
         self.pending_goal_node = None
@@ -3328,8 +3443,8 @@ class AmrHmiWindow(QMainWindow):
         self._log(f'이동 명령 ({mode}) → {goal_name}')
 
     def cancel_navigation(self) -> None:
-        self.ros_node.cancel_navigation()
-        self._log('이동 취소 요청')
+        self.ros_node.cancel_all_missions()
+        self._log('전체 미션 취소 요청')
 
     def complete_serving(self) -> None:
         info = self.ros_node.call_info
@@ -3362,17 +3477,6 @@ class AmrHmiWindow(QMainWindow):
     def _reenable_obstacle_detection(self) -> None:
         if self.obstacle_disable_button.isChecked():
             self.obstacle_disable_button.setChecked(False)
-
-    def set_initial_pose_from_form(self) -> None:
-        self.ros_node.publish_initial_pose(
-            self.x_spin.value(),
-            self.y_spin.value(),
-            self.yaw_spin.value(),
-        )
-        self._log(
-            f'시작 위치 설정: x={self.x_spin.value():.2f}, '
-            f'y={self.y_spin.value():.2f}'
-        )
 
     def add_edge(self) -> None:
         from_name = self.edge_from_combo.currentText().strip()
@@ -3457,10 +3561,37 @@ class AmrHmiWindow(QMainWindow):
                 '(같으면 감지가 깜빡이며 전진할 수 있습니다)',
             )
             return
-        existing = next((node for node in self.nodes if node.get('name') == name), None)
-        node = existing or {
-            'id': max([int(n.get('id', 0)) for n in self.nodes] + [0]) + 1,
-        }
+        selected = self.selected_node
+        selected_id = selected.get('id') if selected else None
+        name_owner = next(
+            (node for node in self.nodes if node.get('name') == name), None
+        )
+        created = False
+        old_name = ''
+        if selected_id is not None:
+            node = next(
+                (item for item in self.nodes if item.get('id') == selected_id),
+                None,
+            )
+            if node is None:
+                QMessageBox.warning(self, '저장 실패', '선택한 노드를 찾지 못했습니다.')
+                return
+            if name_owner is not None and name_owner.get('id') != selected_id:
+                QMessageBox.information(
+                    self,
+                    '이름 중복',
+                    f"'{name}' 이(가) 이미 있습니다. 다른 이름을 쓰세요.",
+                )
+                return
+            old_name = str(node.get('name', ''))
+        elif name_owner is not None:
+            node = name_owner
+        else:
+            node = {
+                'id': max([int(n.get('id', 0)) for n in self.nodes] + [0]) + 1,
+            }
+            self.nodes.append(node)
+            created = True
         node.update({
             'name': name,
             'type': self.type_combo.currentText(),
@@ -3473,6 +3604,8 @@ class AmrHmiWindow(QMainWindow):
             'stop_turn': self.stop_turn_check.isChecked(),
             'narrow_zone': str(self.narrow_zone_combo.currentData() or ''),
         })
+        if old_name and old_name != name:
+            self._rename_node_references(old_name, name)
         self._extra_graph_keys['obstacle_zone_profiles'] = {
             'narrow': {
                 'stop_distance_m': round(narrow_stop, 2),
@@ -3484,16 +3617,53 @@ class AmrHmiWindow(QMainWindow):
         self._extra_graph_keys['obstacle_lidar_yaw_offset_deg'] = round(
             self.lidar_yaw_offset_spin.value(), 1
         )
-        if existing is None:
-            self.nodes.append(node)
         try:
             self._write_graph()
         except Exception as e:
             QMessageBox.warning(self, '저장 실패', str(e))
             self._log(f'저장 실패: {e}', alarm=True)
             return
+        saved_id = node.get('id')
         self.reload_graph()
-        self._log(f'목적지 저장: {name}')
+        self._select_destination_by_id(saved_id)
+        action = '추가' if created else '수정'
+        self._log(f'목적지 {action}: {name}')
+
+    def _rename_node_references(self, old_name: str, new_name: str) -> None:
+        if not old_name or old_name == new_name:
+            return
+        updated: Dict[str, List[str]] = {}
+        for key, steps in self._sequences.items():
+            new_key = new_name if key == old_name else key
+            updated[new_key] = [
+                new_name if step == old_name else step for step in steps
+            ]
+        self._sequences = updated
+        self._extra_graph_keys['sequences'] = self._sequences
+        if self._seq_edit_station == old_name:
+            self._seq_edit_station = new_name
+        self._seq_edit_steps = [
+            new_name if step == old_name else step
+            for step in self._seq_edit_steps
+        ]
+
+    def _select_destination_by_id(self, node_id: Any) -> None:
+        if node_id is None or not hasattr(self, 'destination_list'):
+            return
+        for index in range(self.destination_list.count()):
+            item = self.destination_list.item(index)
+            node = item.data(Qt.UserRole) if item else None
+            if node and node.get('id') == node_id:
+                self.destination_list.setCurrentItem(item)
+                return
+
+    def _start_new_destination(self) -> None:
+        self.destination_list.clearSelection()
+        self.selected_node = None
+        self.map_widget.set_selected_node(None)
+        self.name_edit.clear()
+        self.type_combo.setCurrentText('waypoint')
+        self._log('새 노드 입력 모드')
 
     def fill_with_current_pose(self) -> None:
         pose = self.ros_node.latest_pose
@@ -3504,7 +3674,7 @@ class AmrHmiWindow(QMainWindow):
                 'TF(map → base_link)가 수신된 후 사용할 수 있습니다.',
             )
             return
-        if not self.name_edit.text().strip():
+        if not self.name_edit.text().strip() and self.selected_node is None:
             self.name_edit.setText(f'point_{len(self.nodes) + 1}')
         self.x_spin.setValue(pose['x'])
         self.y_spin.setValue(pose['y'])
@@ -3592,30 +3762,37 @@ class AmrHmiWindow(QMainWindow):
 
         display_goal = current_goal or self.last_goal
         if display_goal:
-            self._set_pill(self.pill_goal, f'목표: {display_goal}', 'ok')
             self.map_widget.set_last_goal(display_goal)
             self.last_goal = display_goal
-        else:
-            self._set_pill(self.pill_goal, '목표: -', None)
-            if nav_state in ('idle', 'arrived', 'failed', 'canceled'):
-                self.map_widget.set_last_goal(None)
-                self.last_goal = None
+        elif nav_state in ('idle', 'arrived', 'failed', 'canceled'):
+            self.map_widget.set_last_goal(None)
+            self.last_goal = None
 
         state_labels = {
             'idle': ('대기', None),
             'navigating': ('이동중', 'moving'),
             'arrived': ('도착', 'moving'),
             'failed': ('실패', 'estop'),
-            'canceled': ('취소됨', None),
+            'canceled': ('대기', None),
             'estoped': ('비상정지', 'estop'),
         }
         if self.estop_active or nav_state == 'estoped':
             self._set_state_label('비상정지', 'estop')
         elif nav_state == 'navigating' and current_goal:
             self._set_state_label(f'{current_goal} 이동중', 'moving')
+        elif nav_state == 'failed':
+            reason = self._friendly_nav_failure(nav_message)
+            label = f'실패 · {reason}' if reason else '실패'
+            self._set_state_label(label, 'estop')
         else:
             label, style = state_labels.get(nav_state, ('대기', None))
             self._set_state_label(label, style)
+        show_reset = (
+            nav_state == 'failed'
+            and not self.estop_active
+        )
+        if self.nav_reset_btn.isVisible() != show_reset:
+            self.nav_reset_btn.setVisible(show_reset)
 
         self._sync_navigation_error(nav_state, nav_message)
 
@@ -3721,6 +3898,36 @@ class AmrHmiWindow(QMainWindow):
             changed = True
         if changed:
             self._update_alarm_tab()
+
+    def _friendly_nav_failure(self, message: str) -> str:
+        text = (message or '').strip()
+        if not text:
+            return ''
+        quoted = re.findall(r"'([^']+)'", text)
+        target = quoted[0] if quoted else ''
+        suffix = f' ({target})' if target else ''
+        lower = text.lower()
+        rules = (
+            ('no graph route', '경로 없음'),
+            ('unknown destination', '없는 목적지'),
+            ('localization is not ready', '위치인식 준비 안 됨'),
+            ('tf unavailable', '위치(TF) 없음'),
+            ('map->base_link', '위치(TF) 없음'),
+            ('edge alignment timed out', '방향 정렬 시간 초과'),
+            ('follow_path server unavailable', 'Nav2 연결 안 됨'),
+            ('send_goal timeout', '경로 전송 시간 초과'),
+            ('rejected path', '경로 거부됨'),
+            ('timed out', '이동 시간 초과'),
+            ('robot work failed', '로봇 작업 실패'),
+            ('off taught path', '티칭 경로 이탈'),
+            ('navigation error', '주행 오류'),
+        )
+        for needle, label in rules:
+            if needle in lower:
+                return f'{label}{suffix}'
+        if len(text) > 48:
+            return text[:48] + '…'
+        return text
 
     def _sync_navigation_error(self, nav_state: str, nav_message: str) -> None:
         state_time, message_time = self.ros_node.nav_event_times

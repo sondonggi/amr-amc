@@ -17,6 +17,7 @@ Subscribes:
   /goal_node           (std_msgs/String)  destination name
   /emergency_stop      (std_msgs/Bool, latched)
   /navigation_cancel   (std_msgs/Empty)   cancel current route
+  /navigation_reset    (std_msgs/Empty)   ack failed/canceled -> idle
 
 Publishes:
   /navigation_state    (std_msgs/String)  idle|navigating|arrived|failed|canceled|estoped
@@ -267,6 +268,7 @@ class LocalNavBridge(Node):
             Bool, "localization_ready", self._on_localization_ready, _latched_qos()
         )
         self.create_subscription(Empty, "navigation_cancel", self._on_cancel, 10)
+        self.create_subscription(Empty, "navigation_reset", self._on_reset, 10)
         self.create_subscription(
             Bool, "emergency_stop", self._on_emergency_stop, _latched_qos()
         )
@@ -301,6 +303,8 @@ class LocalNavBridge(Node):
         self._localization_hold = False
         self._localization_hold_time = 0.0
         self._localization_ready = False
+        self._nav_state = "idle"
+        self._nav_message = ""
 
         # 로봇 작업(다관절 팔) 연동. robot_work 노드 도착 시 robot_arm_bridge 의
         # trigger_robot_work 서비스를 호출해 START 를 보내고 done 을 기다린다.
@@ -351,6 +355,8 @@ class LocalNavBridge(Node):
     # Status
     # ------------------------------------------------------------------
     def _set_state(self, state: str, message: str = "") -> None:
+        self._nav_state = state
+        self._nav_message = message
         state_msg = String()
         state_msg.data = state
         self.state_pub.publish(state_msg)
@@ -812,7 +818,7 @@ class LocalNavBridge(Node):
                 last_mag = 0.0
                 settle = 0
                 # 위치 정지·물리 비상정지로 멈춰 있는 동안은 타임아웃으로
-                # 실패(이후 home 복귀) 처리하지 않는다.
+                # 실패로 미션을 끊지 않는다.
                 if self._io_estop_engaged or self._localization_hold:
                     deadline = time.time() + GOAL_TIMEOUT_SEC
                 time.sleep(period)
@@ -1354,8 +1360,11 @@ class LocalNavBridge(Node):
     # Callbacks
     # ------------------------------------------------------------------
     def _on_emergency_stop(self, msg: Bool) -> None:
-        self._estop_active = bool(msg.data)
-        if self._estop_active:
+        engaged = bool(msg.data)
+        if engaged == self._estop_active:
+            return
+        self._estop_active = engaged
+        if engaged:
             self._stop_navigation_thread()
             self._publish_zero_cmd_vel()
             self._active_goal_name = ""
@@ -1395,9 +1404,19 @@ class LocalNavBridge(Node):
             self.get_logger().info("localization hold released: resuming route")
 
     def _on_localization_ready(self, msg: Bool) -> None:
-        self._localization_ready = bool(msg.data)
-        if not self._localization_ready:
+        ready = bool(msg.data)
+        was_ready = self._localization_ready
+        self._localization_ready = ready
+        if not ready:
             self._publish_zero_cmd_vel()
+            return
+        if (
+            not was_ready
+            and self._nav_state == "failed"
+            and "localization is not ready" in (self._nav_message or "").lower()
+        ):
+            self._active_goal_name = ""
+            self._set_state("idle", "localization recovered")
 
     def _motion_held(self) -> bool:
         """주행을 잠시 멈춰야 하는 상태인지.
@@ -1424,9 +1443,29 @@ class LocalNavBridge(Node):
         if self._estop_active:
             self.get_logger().warn("cancel ignored while emergency stop active")
             return
+        was_active = self._nav_state in ("navigating", "arrived")
         self._stop_navigation_thread()
+        self._publish_robot_work_flags(required=False, done=True)
         self._active_goal_name = ""
-        self._set_state("canceled", "navigation canceled by operator")
+        # call_manager 가 현재 미션을 버리도록 canceled 를 먼저 보낸 뒤,
+        # 화면은 대기(idle)로 돌아가게 한다.
+        if was_active:
+            self._set_state("canceled", "navigation canceled by operator")
+        self._set_state("idle", "ready")
+
+    def _on_reset(self, _msg: Empty) -> None:
+        if self._estop_active:
+            self.get_logger().warn("reset ignored while emergency stop active")
+            return
+        if self._nav_state == "navigating":
+            self.get_logger().warn("reset ignored while navigating; use cancel")
+            return
+        if self._nav_state not in ("failed", "canceled"):
+            return
+        self._stop_navigation_thread()
+        self._publish_robot_work_flags(required=False, done=True)
+        self._active_goal_name = ""
+        self._set_state("idle", "operator reset")
 
     def _on_goal_node(self, msg: String) -> None:
         raw = (msg.data or "").strip()

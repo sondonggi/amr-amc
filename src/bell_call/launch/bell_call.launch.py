@@ -21,7 +21,7 @@ def generate_launch_description():
     )
     idle_return_arg = DeclareLaunchArgument(
         "idle_return", default_value="home",
-        description="호출이 없을 때 복귀할 스테이션",
+        description="사용하지 않음. 복귀는 시퀀스에 직접 넣는다.",
     )
     serve_timeout_arg = DeclareLaunchArgument(
         "serve_timeout_sec", default_value="0.0",
