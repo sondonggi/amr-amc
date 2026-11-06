@@ -4,17 +4,17 @@
 bell_driver_node
 
 USB로 연결된 Syscall RF 벨 수신기에서 신호를 읽어, Bell ID를 스테이션 이름으로
-매핑한 뒤 /bell_event (std_msgs/String) 로 발행한다.
+매핑한 뒤 /bell_event 로 발행한다. HMI 등록용으로 /bell_scan 도 낸다.
 
-  /bell_event payload:
-    "call:<station>"   - 호출 버튼(0F/03)
-    "clear:<station>"  - 해제 버튼(07)
+  /bell_event        "call:<station>" / "clear:<station>"
+  /bell_scan         "ID|action|station"  (미등록이면 station 빈 값)
+  /bell_scan_mode    True 동안은 호출을 내지 않고 스캔만 한다
+  /bell_map_reload   저장한 bell_map.yaml 을 다시 읽는다
 
 프로토콜 유지를 위해 A501->C501, A505->C505 ACK를 자동 응답한다.
 USB를 뽑았다 꽂아도 자동 재연결한다.
 
 매핑은 bell_map.yaml 의 `bells:` 섹션(ID(hex) -> 스테이션 이름)에서 읽는다.
-이 파일은 나중에 HMI에서 편집할 수 있도록 단순한 dict 구조로 둔다.
 """
 
 import os
@@ -23,7 +23,7 @@ import rclpy
 import yaml
 from ament_index_python.packages import get_package_share_directory
 from rclpy.node import Node
-from std_msgs.msg import String
+from std_msgs.msg import Bool, Empty, String
 
 from bell_call import serial_io as sio
 
@@ -60,6 +60,10 @@ class BellDriverNode(Node):
         self.get_logger().info(f"벨 매핑 {len(self.bell_map)}건 로드: {self.bell_map}")
 
         self.event_pub = self.create_publisher(String, "bell_event", 10)
+        self.scan_pub = self.create_publisher(String, "bell_scan", 10)
+        self._scan_mode_until = 0.0
+        self.create_subscription(Bool, "bell_scan_mode", self._on_scan_mode, 10)
+        self.create_subscription(Empty, "bell_map_reload", self._on_map_reload, 10)
 
         self.serial = sio.BellSerial(
             port=self.port, baud=self.baud, rtscts=self.rtscts,
@@ -130,9 +134,20 @@ class BellDriverNode(Node):
         self._last_seen[key] = now
 
         station = self.bell_map.get(bell_id)
+        scan = String()
+        scan.data = f"{bell_id}|{action}|{station or ''}"
+        self.scan_pub.publish(scan)
+
+        if self._scan_mode_active(now):
+            self.get_logger().info(
+                f"벨 스캔 {action.upper()} ID {bell_id}"
+                + (f" -> '{station}'" if station else " (미등록)")
+            )
+            return
+
         if station is None:
             self.get_logger().warn(
-                f"매핑 안 된 벨 ID: {bell_id} (bell_map.yaml 에 추가 필요)")
+                f"매핑 안 된 벨 ID: {bell_id} (관리 탭에서 등록 필요)")
             return
 
         msg = String()
@@ -140,6 +155,19 @@ class BellDriverNode(Node):
         self.event_pub.publish(msg)
         self.get_logger().info(
             f"벨 {action.upper()} -> 스테이션 '{station}' (ID {bell_id})")
+
+    def _scan_mode_active(self, now: float) -> bool:
+        return now < self._scan_mode_until
+
+    def _on_scan_mode(self, msg: Bool) -> None:
+        if bool(msg.data):
+            self._scan_mode_until = self._now() + 3.0
+        else:
+            self._scan_mode_until = 0.0
+
+    def _on_map_reload(self, _msg: Empty) -> None:
+        self.bell_map = self._load_bell_map(self.bell_map_file)
+        self.get_logger().info(f"벨 매핑 재로드 {len(self.bell_map)}건: {self.bell_map}")
 
     def _now(self) -> float:
         return self.get_clock().now().nanoseconds * 1e-9

@@ -265,6 +265,14 @@ class HmiRosNode(Node):
             Bool, 'localization_hold', latched_qos()
         )
         self.set_localization_hold(False)
+        self.bell_scan_mode_pub = self.create_publisher(
+            Bool, 'bell_scan_mode', 10
+        )
+        self.bell_map_reload_pub = self.create_publisher(Empty, 'bell_map_reload', 10)
+        self._bell_scan_lock = threading.Lock()
+        self._last_bell_scan: Optional[Dict[str, str]] = None
+        self._bell_scan_cb = None
+        self.create_subscription(String, 'bell_scan', self._on_bell_scan, 10)
 
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
@@ -450,6 +458,37 @@ class HmiRosNode(Node):
 
     def set_nav_update_callback(self, callback) -> None:
         self._nav_update_cb = callback
+
+    def set_bell_scan_callback(self, callback) -> None:
+        self._bell_scan_cb = callback
+
+    def _on_bell_scan(self, msg: String) -> None:
+        parts = (msg.data or '').split('|', 2)
+        if len(parts) < 2:
+            return
+        event = {
+            'id': str(parts[0]).upper().replace(' ', ''),
+            'action': str(parts[1]).strip().lower(),
+            'station': str(parts[2]).strip() if len(parts) > 2 else '',
+        }
+        if not event['id']:
+            return
+        with self._bell_scan_lock:
+            self._last_bell_scan = event
+        if self._bell_scan_cb is not None:
+            try:
+                self._bell_scan_cb(event)
+            except Exception:
+                pass
+
+    def set_bell_scan_mode(self, enabled: bool) -> None:
+        msg = Bool()
+        msg.data = bool(enabled)
+        self.bell_scan_mode_pub.publish(msg)
+
+    def reload_bell_map(self) -> None:
+        self.bell_map_reload_pub.publish(Empty())
+        self.get_logger().info('HMI bell map reload published')
 
     def _notify_nav_update(self) -> None:
         if self._nav_update_cb is not None:
@@ -1112,6 +1151,7 @@ class MapWidget(QWidget):
 # ----------------------------------------------------------------------
 class AmrHmiWindow(QMainWindow):
     nav_update_signal = pyqtSignal()
+    bell_scan_signal = pyqtSignal(dict)
 
     UI_REFRESH_MS = 1000
     # 작업 완료 버튼 공간을 항상 확보하도록 한 페이지를 한 줄로 유지한다.
@@ -1151,6 +1191,11 @@ class AmrHmiWindow(QMainWindow):
         self._seq_edit_station: Optional[str] = None  # 현재 편집 중인 호출벨
         self._seq_edit_steps: List[str] = []          # 편집 중 경유점 이름(작업본)
         self._seq_edit_dirty: bool = False            # 미저장 변경 여부
+        self._bell_map: Dict[str, str] = {}
+        self._bell_scan_history: List[Dict[str, str]] = []
+        self._bell_scan_mode = False
+        self._scan_bell_id: Optional[str] = None
+        self._selected_bell_id: Optional[str] = None
         self.estop_active: bool = False
         self.localization_alarm_active: bool = False
         self._ndt_bad_since: Optional[float] = None
@@ -1188,6 +1233,8 @@ class AmrHmiWindow(QMainWindow):
         # Nav status changes refresh the UI immediately (queued across threads).
         self.nav_update_signal.connect(self.refresh_status)
         self.ros_node.set_nav_update_callback(self.nav_update_signal.emit)
+        self.bell_scan_signal.connect(self._on_bell_scan_event)
+        self.ros_node.set_bell_scan_callback(self.bell_scan_signal.emit)
 
         self.ui_timer = QTimer(self)
         self.ui_timer.timeout.connect(self.refresh_status)
@@ -1212,6 +1259,10 @@ class AmrHmiWindow(QMainWindow):
         self.watchdog_timer.timeout.connect(self._check_nav_watchdog)
         if self.watchdog_enabled:
             self.watchdog_timer.start(WATCHDOG_REFRESH_MS)
+        self._bell_scan_timer = QTimer(self)
+        self._bell_scan_timer.timeout.connect(
+            lambda: self.ros_node.set_bell_scan_mode(True)
+        )
         self._refresh_mapping_status()
         # 시작 시 장애물 감지를 명시적으로 켠다(latched). 게이트가 늦게 떠도 반영됨.
         QTimer.singleShot(
@@ -1233,6 +1284,8 @@ class AmrHmiWindow(QMainWindow):
 
         self.tabs = QTabWidget()
         self.tabs.setDocumentMode(False)
+        self.tabs.setUsesScrollButtons(False)
+        self.tabs.tabBar().setExpanding(True)
         self.home_tab = self._build_operation_tab()
         self.tabs.addTab(self.home_tab, '홈')
         self.sequence_tab = self._build_sequence_tab()
@@ -1803,6 +1856,8 @@ class AmrHmiWindow(QMainWindow):
         list_layout.addLayout(list_header)
 
         self.manage_list_tabs = QTabWidget()
+        self.manage_list_tabs.setObjectName('CompactTabs')
+        self.manage_list_tabs.setUsesScrollButtons(False)
         self.destination_list = self._configure_scroll_list(QListWidget())
         self.destination_list.itemSelectionChanged.connect(self._on_selection_changed)
         self.edge_list = self._configure_scroll_list(QListWidget())
@@ -1835,19 +1890,23 @@ class AmrHmiWindow(QMainWindow):
         left_col.addWidget(list_card, stretch=3)
         left_wrap = QWidget()
         left_wrap.setLayout(left_col)
-        layout.addWidget(left_wrap, stretch=4)
+        layout.addWidget(left_wrap, stretch=3)
 
         # Right: 목적지 편집 (한 화면에 모두 보이도록 로그는 좌측으로 분리)
         right = QVBoxLayout()
         right.setSpacing(6)
 
-        edit_card = self._card()
-        edit_layout = QVBoxLayout(edit_card)
+        self.edit_card = self._card()
+        edit_layout = QVBoxLayout(self.edit_card)
         edit_layout.setContentsMargins(10, 8, 10, 8)
         edit_layout.setSpacing(4)
         edit_layout.addWidget(self._title('목적지 편집'))
 
         self.destination_edit_tabs = QTabWidget()
+        self.destination_edit_tabs.setObjectName('CompactTabs')
+        self.destination_edit_tabs.setUsesScrollButtons(False)
+        self.destination_edit_tabs.tabBar().setExpanding(True)
+        self.destination_edit_tabs.tabBar().setElideMode(Qt.ElideNone)
         basic_tab = QWidget()
         basic_layout = QVBoxLayout(basic_tab)
         basic_layout.setContentsMargins(5, 2, 5, 2)
@@ -1860,9 +1919,12 @@ class AmrHmiWindow(QMainWindow):
         route_layout = QVBoxLayout(route_tab)
         route_layout.setContentsMargins(8, 6, 8, 6)
         route_layout.setSpacing(8)
+        bell_tab = self._build_bell_edit_tab()
         self.destination_edit_tabs.addTab(basic_tab, '기본')
-        self.destination_edit_tabs.addTab(safety_tab, '안전 설정')
-        self.destination_edit_tabs.addTab(route_tab, '연결·스폰')
+        self.destination_edit_tabs.addTab(safety_tab, '안전')
+        self.destination_edit_tabs.addTab(route_tab, '연결')
+        self.destination_edit_tabs.addTab(bell_tab, '호출벨')
+        self.destination_edit_tabs.currentChanged.connect(self._on_destination_edit_tab_changed)
         edit_layout.addWidget(self.destination_edit_tabs, stretch=1)
 
         self.name_edit = QLineEdit()
@@ -1902,7 +1964,7 @@ class AmrHmiWindow(QMainWindow):
         form = QFormLayout()
         form.setLabelAlignment(Qt.AlignRight)
         form.setFieldGrowthPolicy(QFormLayout.ExpandingFieldsGrow)
-        form.setRowWrapPolicy(QFormLayout.DontWrapRows)
+        form.setRowWrapPolicy(QFormLayout.WrapLongRows)
         form.setHorizontalSpacing(8)
         form.setVerticalSpacing(1)
         # 1) 기본 정보: 목적지 식별 정보
@@ -2159,13 +2221,142 @@ class AmrHmiWindow(QMainWindow):
         route_layout.addWidget(self._title('홈 스폰 (초기 위치 재설정)'))
         route_layout.addLayout(spawn_row)
         route_layout.addStretch(1)
-        right.addWidget(edit_card, stretch=1)
+        right.addWidget(self.edit_card, stretch=1)
 
         # 동작 로그 섹션 제거(요청). 로깅은 내부 버퍼(_log_lines)에만 유지된다.
 
         right_wrap = QWidget()
         right_wrap.setLayout(right)
-        layout.addWidget(right_wrap, stretch=6)
+        layout.addWidget(right_wrap, stretch=7)
+        return tab
+
+    def _build_bell_edit_tab(self) -> QWidget:
+        tabs = QTabWidget()
+        tabs.setObjectName('BellTabs')
+        tabs.setUsesScrollButtons(False)
+        tabs.tabBar().setExpanding(True)
+        tabs.tabBar().setElideMode(Qt.ElideNone)
+        tabs.addTab(self._build_bell_register_tab(), '등록')
+        tabs.addTab(self._build_bell_modify_tab(), '수정')
+        tabs.currentChanged.connect(self._on_bell_sub_tab_changed)
+        self.bell_sub_tabs = tabs
+        return tabs
+
+    def _bell_id_banner(self, text: str) -> QLabel:
+        label = QLabel(text)
+        label.setObjectName('BellIdLabel')
+        label.setAlignment(Qt.AlignVCenter | Qt.AlignLeft)
+        label.setWordWrap(False)
+        label.setFixedHeight(32)
+        return label
+
+    def _bell_caption(self, text: str) -> QLabel:
+        label = QLabel(f'{text}:')
+        label.setObjectName('BellCaption')
+        label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        label.setFixedWidth(96)
+        return label
+
+    def _labeled_field(self, caption: str, widget: QWidget) -> QWidget:
+        wrap = QWidget()
+        row = QHBoxLayout(wrap)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(8)
+        row.addWidget(self._bell_caption(caption))
+        widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        row.addWidget(widget, stretch=1)
+        return wrap
+
+    def _bell_station_combo(self) -> QComboBox:
+        combo = QComboBox()
+        combo.setObjectName('BellSelect')
+        combo.setFixedHeight(34)
+        combo.setMinimumWidth(50)
+        combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self._configure_scroll_combo(combo)
+        combo.setMaxVisibleItems(10)
+        return combo
+
+    def _bell_action_button(self, text: str, primary: bool) -> QPushButton:
+        button = QPushButton(text)
+        button.setObjectName('BellPrimary' if primary else 'BellSecondary')
+        button.setFixedHeight(36)
+        button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        return button
+
+    def _build_bell_register_tab(self) -> QWidget:
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        layout.setContentsMargins(4, 4, 4, 4)
+        layout.setSpacing(5)
+
+        self.bell_scan_btn = self._bell_action_button('스캔 시작', True)
+        self.bell_scan_btn.setCheckable(True)
+        self.bell_scan_btn.toggled.connect(self._on_bell_scan_toggled)
+        layout.addWidget(self.bell_scan_btn)
+
+        self.bell_last_label = QLabel('없음')
+        self.bell_last_label.setObjectName('HintLabel')
+        self.bell_last_label.setWordWrap(False)
+        self.bell_last_label.setFixedHeight(28)
+        layout.addWidget(self._labeled_field('마지막 수신', self.bell_last_label))
+
+        self.bell_id_label = self._bell_id_banner('벨을 스캔하세요')
+        self.bell_reg_status_label = QLabel('-')
+        self.bell_reg_status_label.setObjectName('HintLabel')
+        self.bell_reg_status_label.setAlignment(Qt.AlignVCenter | Qt.AlignRight)
+        self.bell_reg_status_label.setWordWrap(False)
+        self.bell_reg_status_label.setFixedHeight(32)
+        self.bell_reg_status_label.setMinimumWidth(72)
+        id_wrap = QWidget()
+        id_wrap.setFixedHeight(32)
+        id_row = QHBoxLayout(id_wrap)
+        id_row.setContentsMargins(0, 0, 0, 0)
+        id_row.setSpacing(8)
+        id_row.addWidget(self.bell_id_label, stretch=1)
+        id_row.addWidget(self.bell_reg_status_label)
+        layout.addWidget(self._labeled_field('벨 ID', id_wrap))
+
+        self.bell_name_combo = self._bell_station_combo()
+        layout.addWidget(self._labeled_field('목적지', self.bell_name_combo))
+
+        self.bell_register_btn = self._bell_action_button('등록', True)
+        self.bell_register_btn.setEnabled(False)
+        self.bell_register_btn.clicked.connect(self.register_selected_bell)
+        layout.addWidget(self.bell_register_btn)
+
+        self.bell_scan_combo = self._bell_station_combo()
+        self.bell_scan_combo.currentIndexChanged.connect(self._on_bell_scan_selected)
+        layout.addWidget(self._labeled_field('최근 스캔', self.bell_scan_combo))
+        self._populate_bell_scan_list()
+        layout.addStretch(1)
+        return tab
+
+    def _build_bell_modify_tab(self) -> QWidget:
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        layout.setContentsMargins(4, 4, 4, 4)
+        layout.setSpacing(6)
+
+        self.bell_select_combo = self._bell_station_combo()
+        self.bell_select_combo.currentIndexChanged.connect(self._on_bell_list_selected)
+        layout.addWidget(self._labeled_field('등록된 벨', self.bell_select_combo))
+
+        self.bell_edit_name_combo = self._bell_station_combo()
+        layout.addWidget(self._labeled_field('목적지', self.bell_edit_name_combo))
+
+        action_row = QHBoxLayout()
+        action_row.setSpacing(6)
+        self.bell_remap_btn = self._bell_action_button('목적지 변경', True)
+        self.bell_remap_btn.setEnabled(False)
+        self.bell_remap_btn.clicked.connect(self.remap_selected_bell)
+        self.bell_delete_btn = self._bell_action_button('삭제', False)
+        self.bell_delete_btn.setEnabled(False)
+        self.bell_delete_btn.clicked.connect(self.delete_selected_bell)
+        action_row.addWidget(self.bell_remap_btn)
+        action_row.addWidget(self.bell_delete_btn)
+        layout.addLayout(action_row)
+        layout.addStretch(1)
         return tab
 
     # ------------------------------------------------------------------
@@ -2231,6 +2422,20 @@ class AmrHmiWindow(QMainWindow):
                 color: #94a3b8;
                 font-size: 13px;
             }
+            QLabel#BellIdLabel {
+                background: #0f1729;
+                border: 1px solid #3b82f6;
+                border-radius: 8px;
+                color: #dbeafe;
+                font-size: 15px;
+                font-weight: 700;
+                padding: 2px 8px;
+            }
+            QListWidget#BellList::item {
+                font-size: 16px;
+                font-weight: 700;
+                padding: 10px 8px;
+            }
             QLabel#AlarmBanner {
                 background: #14532d;
                 border: 2px solid #166534;
@@ -2259,6 +2464,58 @@ class AmrHmiWindow(QMainWindow):
                 font-size: 12px;
                 font-weight: 600;
                 letter-spacing: 0.4px;
+            }
+            QLabel#BellCaption {
+                color: #94a3b8;
+                font-size: 13px;
+                font-weight: 700;
+            }
+            QComboBox#BellSelect {
+                font-size: 14px;
+                font-weight: 700;
+                min-height: 34px;
+                padding: 2px 8px;
+            }
+            QComboBox#BellSelect QAbstractItemView {
+                font-size: 14px;
+                font-weight: 700;
+                padding: 2px;
+            }
+            QTabWidget#BellTabs::pane {
+                border: 1px solid #33486f;
+                border-radius: 0 8px 8px 8px;
+                background: #080e1b;
+                top: -1px;
+                padding: 4px;
+            }
+            QTabWidget#BellTabs QTabBar::tab {
+                padding: 4px 10px;
+                min-width: 56px;
+                margin-right: 2px;
+                font-size: 13px;
+            }
+            QPushButton#BellPrimary {
+                background: #1d4ed8;
+                border: 2px solid #3b82f6;
+                color: #ffffff;
+                font-size: 15px;
+                font-weight: 700;
+                padding: 4px 10px;
+            }
+            QPushButton#BellPrimary:hover { background: #2563eb; }
+            QPushButton#BellPrimary:pressed {
+                background: #60a5fa;
+                border: 2px solid #dbeafe;
+            }
+            QPushButton#BellPrimary:disabled {
+                background: #1e293b;
+                border: 2px solid #334155;
+                color: #64748b;
+            }
+            QPushButton#BellSecondary {
+                font-size: 15px;
+                font-weight: 700;
+                padding: 4px 10px;
             }
             QLabel#Pill {
                 background: #111a2c;
@@ -2342,8 +2599,8 @@ class AmrHmiWindow(QMainWindow):
             QTabBar::tab {
                 background: #1b2740;
                 color: #a8b6cc;
-                padding: 8px 26px;
-                margin-right: 4px;
+                padding: 8px 12px;
+                margin-right: 3px;
                 border: 2px solid #33486f;
                 border-bottom: none;
                 border-top-left-radius: 10px;
@@ -2362,6 +2619,12 @@ class AmrHmiWindow(QMainWindow):
                 color: #ffffff;
                 background: #29416a;
                 border-color: #4f6f9f;
+            }
+            QTabWidget#CompactTabs QTabBar::tab {
+                padding: 6px 8px;
+                min-width: 44px;
+                margin-right: 2px;
+                font-size: 14px;
             }
 
             QListWidget, QTextEdit {
@@ -2647,6 +2910,7 @@ class AmrHmiWindow(QMainWindow):
             self._populate_seq_palette()
             self._seq_edit_refresh_list()
             self._update_seq_edit_ui()
+            self._load_bell_map_into_ui()
             self.map_widget.set_graph(self.nodes, self.edges)
             self._set_label_text(self.node_count_label, f'{len(self.nodes)}')
             self._log(f'목적지 {len(self.nodes)}개 로드')
@@ -3372,6 +3636,312 @@ class AmrHmiWindow(QMainWindow):
             self.narrow_zone_combo.setCurrentIndex(max(marker_index, 0))
         self.map_widget.set_selected_node(self.selected_node)
 
+    def _on_destination_edit_tab_changed(self, index: int) -> None:
+        is_bell = self.destination_edit_tabs.tabText(index) == '호출벨'
+        if is_bell:
+            self._populate_bell_name_combo()
+            self._populate_bell_list()
+            self._sync_bell_register()
+        elif self._bell_scan_mode:
+            self.bell_scan_btn.setChecked(False)
+
+    def _on_bell_sub_tab_changed(self, index: int) -> None:
+        if index != 0 and self._bell_scan_mode:
+            self.bell_scan_btn.setChecked(False)
+        if index == 1:
+            self._populate_bell_list()
+
+    def _bell_map_paths(self) -> List[Path]:
+        paths: List[Path] = []
+        seen = set()
+        for path in (
+            default_bell_map_path(),
+            workspace_dir() / 'src' / 'bell_call' / 'config' / 'bell_map.yaml',
+        ):
+            try:
+                key = path.resolve()
+            except OSError:
+                key = path
+            if key in seen:
+                continue
+            seen.add(key)
+            paths.append(path)
+        return paths
+
+    def _load_bell_map_into_ui(self) -> None:
+        self._bell_map = self._load_bell_destinations()
+        self._populate_bell_name_combo()
+        self._populate_bell_list()
+        self._sync_bell_register()
+
+    def _fill_bell_station_combo(self, combo: QComboBox) -> None:
+        current = combo.currentText().strip()
+        names = [
+            str(node.get('name', ''))
+            for node in (self._station_nodes() + self._home_nodes())
+            if node.get('name')
+        ]
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItems(names)
+        if current and current in names:
+            combo.setCurrentText(current)
+        combo.blockSignals(False)
+
+    def _populate_bell_name_combo(self) -> None:
+        if hasattr(self, 'bell_name_combo'):
+            self._fill_bell_station_combo(self.bell_name_combo)
+        if hasattr(self, 'bell_edit_name_combo'):
+            self._fill_bell_station_combo(self.bell_edit_name_combo)
+
+    def _select_combo_data(self, combo: QComboBox, value: Optional[str]) -> None:
+        if not value:
+            return
+        idx = combo.findData(value)
+        if idx >= 0:
+            combo.setCurrentIndex(idx)
+
+    def _populate_bell_list(self) -> None:
+        if not hasattr(self, 'bell_select_combo'):
+            return
+        prev = self._selected_bell_id
+        combo = self.bell_select_combo
+        combo.blockSignals(True)
+        combo.clear()
+        names = self._node_names()
+        for bell_id in sorted(self._bell_map, key=natural_name_key):
+            station = self._bell_map[bell_id]
+            mark = '' if station in names else ' (없는 노드)'
+            combo.addItem(f'{station}{mark}  →  {bell_id}', bell_id)
+        if combo.count() == 0:
+            combo.addItem('등록된 벨 없음', '')
+            combo.setEnabled(False)
+        else:
+            combo.setEnabled(True)
+            self._select_combo_data(combo, prev)
+            if combo.currentData() in (None, '') and prev is None:
+                combo.setCurrentIndex(0)
+        combo.blockSignals(False)
+        self._on_bell_list_selected()
+
+    def _sync_bell_register(self) -> None:
+        if not hasattr(self, 'bell_id_label'):
+            return
+        bell_id = self._scan_bell_id or ''
+        if not bell_id:
+            self.bell_id_label.setText('벨을 스캔하세요')
+            self.bell_reg_status_label.setText('-')
+            self.bell_register_btn.setEnabled(False)
+            return
+        self.bell_id_label.setText(bell_id)
+        mapped = self._bell_map.get(bell_id, '')
+        if mapped:
+            self.bell_reg_status_label.setText('등록됨')
+            idx = self.bell_name_combo.findText(mapped)
+            if idx >= 0:
+                self.bell_name_combo.setCurrentIndex(idx)
+        else:
+            self.bell_reg_status_label.setText('미등록')
+        self.bell_register_btn.setEnabled(True)
+
+    def _sync_bell_editor(self) -> None:
+        if not hasattr(self, 'bell_select_combo'):
+            return
+        bell_id = str(self.bell_select_combo.currentData() or '') or ''
+        self._selected_bell_id = bell_id or None
+        mapped = self._bell_map.get(bell_id, '') if bell_id else ''
+        enabled = bool(bell_id and mapped)
+        if enabled:
+            idx = self.bell_edit_name_combo.findText(mapped)
+            if idx >= 0:
+                self.bell_edit_name_combo.setCurrentIndex(idx)
+        self.bell_remap_btn.setEnabled(enabled)
+        self.bell_delete_btn.setEnabled(enabled)
+
+    def _on_bell_list_selected(self, _index: int = 0) -> None:
+        if not hasattr(self, 'bell_select_combo'):
+            return
+        self._sync_bell_editor()
+
+    def _on_bell_scan_toggled(self, enabled: bool) -> None:
+        self._bell_scan_mode = bool(enabled)
+        self.ros_node.set_bell_scan_mode(enabled)
+        if enabled:
+            self.bell_scan_btn.setText('스캔 종료')
+            self._bell_scan_timer.start(1000)
+            self._log('호출벨 스캔 시작 (호출 발행 중지)')
+        else:
+            self.bell_scan_btn.setText('스캔 시작')
+            self._bell_scan_timer.stop()
+            self._log('호출벨 스캔 종료')
+
+    def _on_bell_scan_event(self, event: Dict[str, str]) -> None:
+        bell_id = event.get('id', '')
+        if not bell_id:
+            return
+        action = '호출' if event.get('action') == 'call' else '해제'
+        mapped = event.get('station') or self._bell_map.get(bell_id, '')
+        status = mapped if mapped else '미등록'
+        stamp = time.strftime('%H:%M:%S')
+        self._set_label_text(
+            self.bell_last_label,
+            f'{stamp}  {bell_id}  {action}  ({status})',
+        )
+        if self._bell_scan_mode:
+            self._scan_bell_id = bell_id
+        record = {
+            'id': bell_id,
+            'action': event.get('action', ''),
+            'station': mapped,
+            'stamp': stamp,
+        }
+        self._bell_scan_history = [
+            item for item in self._bell_scan_history if item.get('id') != bell_id
+        ]
+        self._bell_scan_history.insert(0, record)
+        self._bell_scan_history = self._bell_scan_history[:20]
+        self._populate_bell_scan_list()
+        if not self._bell_scan_mode:
+            return
+        self._select_combo_data(self.bell_scan_combo, bell_id)
+        self._sync_bell_register()
+
+    def _populate_bell_scan_list(self) -> None:
+        if not hasattr(self, 'bell_scan_combo'):
+            return
+        prev = self._scan_bell_id
+        combo = self.bell_scan_combo
+        combo.blockSignals(True)
+        combo.clear()
+        for record in self._bell_scan_history:
+            mapped = record.get('station') or '미등록'
+            action = '호출' if record.get('action') == 'call' else '해제'
+            combo.addItem(
+                f"{record.get('id', '')}  →  {mapped}  ({action})",
+                record.get('id', ''),
+            )
+        if combo.count() == 0:
+            combo.addItem('스캔 기록 없음', '')
+        else:
+            self._select_combo_data(combo, prev)
+        combo.blockSignals(False)
+
+    def _on_bell_scan_selected(self, _index: int = 0) -> None:
+        if not hasattr(self, 'bell_scan_combo'):
+            return
+        bell_id = str(self.bell_scan_combo.currentData() or '')
+        if not bell_id:
+            return
+        self._scan_bell_id = bell_id
+        self._sync_bell_register()
+
+    def register_selected_bell(self) -> None:
+        self._apply_bell_mapping(
+            self._scan_bell_id,
+            self.bell_name_combo.currentText().strip(),
+            missing_id='먼저 벨을 스캔하세요.',
+        )
+
+    def remap_selected_bell(self) -> None:
+        self._apply_bell_mapping(
+            self._selected_bell_id,
+            self.bell_edit_name_combo.currentText().strip(),
+            missing_id='등록된 벨을 선택하세요.',
+        )
+
+    def _apply_bell_mapping(
+        self,
+        bell_id: Optional[str],
+        name: str,
+        missing_id: str,
+    ) -> None:
+        bell_id = (bell_id or '').upper().replace(' ', '')
+        if not bell_id:
+            QMessageBox.information(self, '호출벨', missing_id)
+            return
+        if not name:
+            QMessageBox.information(self, '호출벨', '목적지 이름을 선택하세요.')
+            return
+        if name not in self._node_names():
+            QMessageBox.warning(
+                self,
+                '호출벨',
+                f"'{name}' 노드가 없습니다. 관리 탭에서 목적지를 먼저 만드세요.",
+            )
+            return
+        previous = self._bell_map.get(bell_id)
+        if previous == name:
+            QMessageBox.information(self, '호출벨', '이미 그 목적지로 되어 있습니다.')
+            return
+        self._bell_map[bell_id] = name
+        try:
+            self._write_bell_map()
+        except Exception as exc:
+            QMessageBox.warning(self, '호출벨 저장 실패', str(exc))
+            return
+        self.ros_node.reload_bell_map()
+        self._populate_bell_list()
+        self._sync_bell_register()
+        action = '변경' if previous else '등록'
+        self._log(f'호출벨 {action}: {bell_id} → {name}')
+
+    def delete_selected_bell(self) -> None:
+        bell_id = ''
+        if hasattr(self, 'bell_select_combo'):
+            bell_id = str(self.bell_select_combo.currentData() or '')
+        bell_id = bell_id or (self._selected_bell_id or '')
+        if not bell_id or bell_id not in self._bell_map:
+            QMessageBox.information(self, '호출벨 삭제', '삭제할 호출벨을 선택하세요.')
+            return
+        station = self._bell_map.get(bell_id, '')
+        reply = QMessageBox.question(
+            self,
+            '호출벨 삭제',
+            f'{bell_id} → {station} 매핑을 삭제할까요?',
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
+        self._bell_map.pop(bell_id, None)
+        try:
+            self._write_bell_map()
+        except Exception as exc:
+            QMessageBox.warning(self, '호출벨 삭제 실패', str(exc))
+            return
+        self.ros_node.reload_bell_map()
+        if self._selected_bell_id == bell_id:
+            self._selected_bell_id = None
+        self._populate_bell_list()
+        self._sync_bell_register()
+        self._log(f'호출벨 삭제: {bell_id}')
+
+    def _write_bell_map(self) -> None:
+        lines = [
+            '# 호출벨 매핑 설정 (HMI 관리 탭에서 편집)',
+            '#',
+            '# bells: Bell ID(hex, 대문자) -> 스테이션 이름(local_graph.json 의 node name)',
+        ]
+        if not self._bell_map:
+            lines.append('bells: {}')
+        else:
+            lines.append('bells:')
+            for index, bell_id in enumerate(sorted(self._bell_map, key=natural_name_key), 1):
+                station = self._bell_map[bell_id]
+                lines.append(f'  "{bell_id}": "{station}"   # {index}번 벨')
+        text = '\n'.join(lines) + '\n'
+        last_error: Optional[Exception] = None
+        wrote = False
+        for path in self._bell_map_paths():
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text, encoding='utf-8')
+                wrote = True
+            except Exception as exc:
+                last_error = exc
+        if not wrote and last_error is not None:
+            raise last_error
+
     def send_selected_goal(self) -> None:
         if not self.selected_node:
             QMessageBox.information(self, '목적지 선택 필요', '목적지를 먼저 선택하세요.')
@@ -3799,8 +4369,9 @@ class AmrHmiWindow(QMainWindow):
         result: Dict[str, str] = {}
         for bell_id, station in bells.items():
             name = str(station or '').strip()
-            if name:
-                result[str(bell_id).strip()] = name
+            key = str(bell_id).upper().replace(' ', '')
+            if name and key:
+                result[key] = name
         return result
 
     def _graph_integrity_problems(self) -> List[Tuple[str, str]]:
@@ -4275,6 +4846,8 @@ class AmrHmiWindow(QMainWindow):
             )
 
     def closeEvent(self, event) -> None:
+        if self._bell_scan_mode:
+            self.bell_scan_btn.setChecked(False)
         for process, label in (
             (self.nav_process, '네비 모드'),
         ):
@@ -4285,7 +4858,18 @@ class AmrHmiWindow(QMainWindow):
 # ----------------------------------------------------------------------
 # Entry point
 # ----------------------------------------------------------------------
+def _disable_virtual_keyboard() -> None:
+    """터치 HMI에서 ibus/Onboard 가상 자판이 버튼마다 뜨지 않게 한다."""
+    if os.environ.get('HERO_HMI_IM', '').lower() in ('1', 'true', 'yes', 'on'):
+        return
+    os.environ['QT_IM_MODULE'] = 'none'
+    os.environ['GTK_IM_MODULE'] = 'none'
+    os.environ['XMODIFIERS'] = '@im=none'
+    os.environ['NO_AT_BRIDGE'] = '1'
+
+
 def main(args=None) -> int:
+    _disable_virtual_keyboard()
     rclpy.init(args=args)
     ros_node = HmiRosNode()
 

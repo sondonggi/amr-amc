@@ -1,12 +1,8 @@
-# 호출벨 매핑 설정 (HMI에서 편집 가능한 단순 구조)
+# 호출벨 매핑 설정 (HMI 관리 탭에서 편집)
 #
 # bells: Bell ID(hex, 대문자) -> 스테이션 이름(local_graph.json 의 node name)
-#   - Bell ID 는 bell_rf_test.py 또는 bell_driver 로그에서 확인 가능
-#   - 스테이션 이름은 src/hero/config/local_graph.json 의 "name" 과 일치해야 함
-#
-# 2026-09-30 새 호출벨을 누른 순서대로 1~6번 지정
 bells:
-  "2510FB86": "M3-C9-33"   # 1번 벨
+  "2505E3C4": "4"   # 1번 벨
   "2509E28E": "M3-B7-13"   # 2번 벨
-  "25051DA5": "3"   # 3번 벨
-  "2505E3C4": "4"   # 4번 벨
+  "2510FB86": "M3-C9-33"   # 3번 벨
+  "25051DA5": "3"   # 4번 벨
