@@ -4,9 +4,10 @@
 call_manager_node
 
 호출벨 이벤트(/bell_event)를 FIFO 큐로 관리하며, 한 번에 한 곳씩 navi.py 에
-목적지(/goal_node)를 디스패치한다. 도착하면 그 자리에서 대기하다가 HMI "완료"
-버튼(/call_complete)을 받으면 시퀀스의 다음 스텝으로 진행한다. 시퀀스가 끝나면
-대기 큐의 다음 미션을 시작하고, 큐가 비면 마지막 스텝에서 대기한다.
+목적지(/goal_node)를 디스패치한다. 시퀀스 중간 스텝은 도착 후 HMI "완료"
+버튼(/call_complete)을 받아야 다음 스텝으로 간다. 시퀀스 마지막 스텝은 도착과
+동시에 완료로 처리하고, 대기 큐의 다음 미션을 시작한다. 큐가 비면 그 자리에서
+대기한다.
 자동 home 복귀는 하지 않는다. 복귀가 필요하면 시퀀스 끝에 T1/T2 등을 넣는다.
 
 구독:
@@ -72,9 +73,10 @@ class CallManagerNode(Node):
 
         # 호출벨(스테이션)별 시퀀스: {"1": ["1-1","1-2","1"], ...}
         # HMI 시퀀스 탭이 local_graph.json 의 "sequences" 키로 저장한다. 호출벨을
-        # 누르면 그 스테이션의 시퀀스대로 경유점을 하나씩 방문하고, 각 스텝 도착
-        # 후 HMI "작업완료"(call_complete)를 받아야 다음 스텝으로 진행한다. 마지막
-        # 스텝까지 끝나면 큐의 다음 미션을 시작하고, 없으면 그 자리에 대기한다.
+        # 누르면 그 스테이션의 시퀀스대로 경유점을 하나씩 방문한다. 중간 스텝은
+        # 도착 후 HMI "작업완료"(call_complete)를 받아야 다음으로 간다. 마지막
+        # 스텝은 도착 즉시 완료하고 큐의 다음 미션을 시작한다. 없으면 그 자리에
+        # 대기한다.
         # 시퀀스가 없는 스테이션은 기존처럼 단일 목적지로 처리한다.
         self.sequences = {}             # 스테이션 -> 경유점 이름 목록
         self._mission = None            # 현재 미션(누른 호출벨=스테이션 이름)
@@ -173,10 +175,16 @@ class CallManagerNode(Node):
         if nav == "arrived":
             self._external_move = False
             if self.state == ST_NAVIGATING:
-                self.state = ST_SERVING
-                self._serve_started = self._now()
-                self.get_logger().info(f"도착: '{self.current}' — 완료 대기중")
-                self._publish_queue()
+                if self._is_sequence_last_step():
+                    self.get_logger().info(
+                        f"도착: '{self.current}' — 시퀀스 마지막, 작업완료 없이 다음으로"
+                    )
+                    self._complete_current("시퀀스 마지막 자동 완료")
+                else:
+                    self.state = ST_SERVING
+                    self._serve_started = self._now()
+                    self.get_logger().info(f"도착: '{self.current}' — 완료 대기중")
+                    self._publish_queue()
             elif self.state == ST_RETURNING:
                 self.get_logger().info("복귀 이동 완료")
                 self.current = None
@@ -273,6 +281,14 @@ class CallManagerNode(Node):
         if steps:
             return list(steps)
         return [station]
+
+    def _is_sequence_last_step(self) -> bool:
+        """정의된 시퀀스의 마지막 스텝인지. 시퀀스 없는 단일 목적지는 해당 없다."""
+        if not self._mission or not self._seq_steps:
+            return False
+        if self._mission not in self.sequences:
+            return False
+        return self._seq_index >= len(self._seq_steps) - 1
 
     # ------------------------------------------------------------------
     # 미션(시퀀스) 실행
