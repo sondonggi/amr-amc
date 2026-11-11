@@ -14,24 +14,24 @@ USB로 연결된 Syscall RF 벨 수신기에서 신호를 읽어, Bell ID를 스
 프로토콜 유지를 위해 A501->C501, A505->C505 ACK를 자동 응답한다.
 USB를 뽑았다 꽂아도 자동 재연결한다.
 
-매핑은 bell_map.yaml 의 `bells:` 섹션(ID(hex) -> 스테이션 이름)에서 읽는다.
+매핑은 호기별 ~/.hero/bell_map.yaml 의 `bells:` 섹션(ID(hex) -> 스테이션 이름)에서
+읽는다(bell_map_path 참고).
 """
 
 import os
 
 import rclpy
 import yaml
-from ament_index_python.packages import get_package_share_directory
 from rclpy.node import Node
 from std_msgs.msg import Bool, Empty, String
 
 from bell_call import serial_io as sio
+from bell_call.bell_map_path import ensure_local_bell_map
 
 
 def _default_bell_map_path() -> str:
     try:
-        share = get_package_share_directory("bell_call")
-        return os.path.join(share, "config", "bell_map.yaml")
+        return ensure_local_bell_map()
     except Exception:
         return ""
 

@@ -132,13 +132,14 @@ def default_graph_path() -> Path:
 
 
 def default_bell_map_path() -> Path:
-    env_path = os.environ.get('HERO_BELL_MAP')
-    if env_path:
-        return Path(env_path)
     try:
-        return Path(get_package_share_directory('bell_call')) / 'config' / 'bell_map.yaml'
-    except PackageNotFoundError:
-        return workspace_dir() / 'src' / 'bell_call' / 'config' / 'bell_map.yaml'
+        from bell_call.bell_map_path import ensure_local_bell_map
+        return Path(ensure_local_bell_map())
+    except Exception:
+        env_path = os.environ.get('HERO_BELL_MAP')
+        if env_path:
+            return Path(env_path)
+        return Path.home() / '.hero' / 'bell_map.yaml'
 
 
 def default_map_yaml_path() -> Path:
@@ -3688,10 +3689,9 @@ class AmrHmiWindow(QMainWindow):
     def _bell_map_paths(self) -> List[Path]:
         paths: List[Path] = []
         seen = set()
-        for path in (
-            default_bell_map_path(),
-            workspace_dir() / 'src' / 'bell_call' / 'config' / 'bell_map.yaml',
-        ):
+        # 저장소의 config/bell_map.yaml 에는 쓰지 않는다: git 추적 파일이라
+        # 호기별 매핑이 커밋돼 다른 호기 pull 때 덮어쓰였다.
+        for path in (default_bell_map_path(),):
             try:
                 key = path.resolve()
             except OSError:

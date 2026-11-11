@@ -1,19 +1,15 @@
-import os
-
-from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
+from bell_call.bell_map_path import ensure_local_bell_map
+
 
 def generate_launch_description():
-    pkg_share = get_package_share_directory("bell_call")
-    default_map = os.path.join(pkg_share, "config", "bell_map.yaml")
-
     bell_map_arg = DeclareLaunchArgument(
-        "bell_map_file", default_value=default_map,
-        description="Bell ID -> 스테이션 매핑 yaml 경로",
+        "bell_map_file", default_value=ensure_local_bell_map(),
+        description="Bell ID -> 스테이션 매핑 yaml 경로 (호기별, git 밖)",
     )
     port_arg = DeclareLaunchArgument(
         "port", default_value="",
