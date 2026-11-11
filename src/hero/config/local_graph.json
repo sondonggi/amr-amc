@@ -29,7 +29,7 @@
     {
       "id": 5,
       "name": "M3D-4-1",
-      "type": "station",
+      "type": "home",
       "x": 14.86,
       "y": 19.719,
       "yaw": -1.634,
@@ -172,7 +172,7 @@
     {
       "id": 24,
       "name": "M3H-3-1",
-      "type": "station",
+      "type": "home",
       "x": 12.593,
       "y": -30.185,
       "yaw": 1.525,
@@ -185,7 +185,7 @@
     {
       "id": 26,
       "name": "3",
-      "type": "station",
+      "type": "home",
       "x": 1.608,
       "y": 0.143,
       "yaw": -0.083,
@@ -198,7 +198,7 @@
     {
       "id": 27,
       "name": "4",
-      "type": "station",
+      "type": "home",
       "x": 12.841,
       "y": -26.052,
       "yaw": 1.513,
@@ -224,9 +224,9 @@
     {
       "id": 30,
       "name": "M3-A9-13",
-      "type": "station",
-      "x": 11.842,
-      "y": -46.223000000000035,
+      "type": "home",
+      "x": 12.042000000000003,
+      "y": -46.223,
       "yaw": 1.491,
       "max_vel": 0.0,
       "wait_sec": 0.0,
@@ -237,9 +237,9 @@
     {
       "id": 31,
       "name": "M3-C8-13",
-      "type": "station",
+      "type": "home",
       "x": 14.646,
-      "y": 13.975000000000001,
+      "y": 13.975,
       "yaw": 1.516,
       "max_vel": 0.5,
       "wait_sec": 0.0,
@@ -274,24 +274,11 @@
       "narrow_zone": "off"
     },
     {
-      "id": 35,
-      "name": "1.16",
-      "type": "waypoint",
-      "x": 13.726,
-      "y": -38.116,
-      "yaw": 1.546,
-      "max_vel": 0.5,
-      "wait_sec": 0.0,
-      "robot_work": false,
-      "stop_turn": false,
-      "narrow_zone": "off"
-    },
-    {
       "id": 36,
       "name": "1.17",
-      "type": "waypoint",
+      "type": "home",
       "x": 14.646,
-      "y": 14.225000000000005,
+      "y": 14.225,
       "yaw": 1.516,
       "max_vel": 0.5,
       "wait_sec": 0.0,
@@ -301,27 +288,253 @@
     },
     {
       "id": 37,
-      "name": "T1",
+      "name": "T2",
       "type": "home",
-      "x": 13.706,
-      "y": -38.954,
-      "yaw": 1.539,
+      "x": 36.7,
+      "y": 12.826,
+      "yaw": 3.101,
+      "max_vel": 0.5,
+      "wait_sec": 0.0,
+      "robot_work": false,
+      "stop_turn": false,
+      "narrow_zone": "off"
+    },
+    {
+      "id": 38,
+      "name": "2.1",
+      "type": "station",
+      "x": 4.093,
+      "y": -37.068,
+      "yaw": 3.124,
       "max_vel": 0.0,
       "wait_sec": 0.0,
       "robot_work": false,
       "stop_turn": false,
       "narrow_zone": ""
+    },
+    {
+      "id": 39,
+      "name": "T1",
+      "type": "home",
+      "x": 15.511,
+      "y": -38.998,
+      "yaw": 1.521,
+      "max_vel": 0.5,
+      "wait_sec": 0.0,
+      "robot_work": false,
+      "stop_turn": false,
+      "narrow_zone": "off"
+    },
+    {
+      "id": 40,
+      "name": "1.18",
+      "type": "waypoint",
+      "x": 15.528,
+      "y": -38.183,
+      "yaw": 1.518,
+      "max_vel": 0.5,
+      "wait_sec": 0.0,
+      "robot_work": false,
+      "stop_turn": false,
+      "narrow_zone": "off"
+    },
+    {
+      "id": 41,
+      "name": "2.2",
+      "type": "waypoint",
+      "x": 14.639,
+      "y": 16.217,
+      "yaw": 3.097,
+      "max_vel": 0.35,
+      "wait_sec": 0.0,
+      "robot_work": false,
+      "stop_turn": true,
+      "narrow_zone": ""
+    },
+    {
+      "id": 42,
+      "name": "2.3",
+      "type": "waypoint",
+      "x": 12.533,
+      "y": 16.277,
+      "yaw": 3.089,
+      "max_vel": 0.35,
+      "wait_sec": 0.0,
+      "robot_work": false,
+      "stop_turn": false,
+      "narrow_zone": "off"
+    },
+    {
+      "id": 43,
+      "name": "2.4",
+      "type": "waypoint",
+      "x": 8.788,
+      "y": 16.409,
+      "yaw": 3.095,
+      "max_vel": 0.35,
+      "wait_sec": 0.0,
+      "robot_work": false,
+      "stop_turn": false,
+      "narrow_zone": "off"
+    },
+    {
+      "id": 44,
+      "name": "2.5",
+      "type": "waypoint",
+      "x": 3.258,
+      "y": 16.6,
+      "yaw": 3.117,
+      "max_vel": 0.35,
+      "wait_sec": 0.0,
+      "robot_work": false,
+      "stop_turn": false,
+      "narrow_zone": "off"
+    },
+    {
+      "id": 45,
+      "name": "2.6",
+      "type": "home",
+      "x": -1.283,
+      "y": 16.695,
+      "yaw": 3.119,
+      "max_vel": 0.35,
+      "wait_sec": 0.0,
+      "robot_work": false,
+      "stop_turn": false,
+      "narrow_zone": "off"
+    },
+    {
+      "id": 46,
+      "name": "2.7",
+      "type": "waypoint",
+      "x": -6.639,
+      "y": 16.873,
+      "yaw": 3.103,
+      "max_vel": 0.35,
+      "wait_sec": 0.0,
+      "robot_work": false,
+      "stop_turn": false,
+      "narrow_zone": "off"
+    },
+    {
+      "id": 47,
+      "name": "2.9",
+      "type": "waypoint",
+      "x": -8.957,
+      "y": 16.362,
+      "yaw": -1.639,
+      "max_vel": 0.35,
+      "wait_sec": 0.0,
+      "robot_work": false,
+      "stop_turn": false,
+      "narrow_zone": "off"
+    },
+    {
+      "id": 48,
+      "name": "2.8",
+      "type": "waypoint",
+      "x": -8.194,
+      "y": 17.064,
+      "yaw": 3.073,
+      "max_vel": 0.35,
+      "wait_sec": 0.0,
+      "robot_work": false,
+      "stop_turn": false,
+      "narrow_zone": "off"
+    },
+    {
+      "id": 49,
+      "name": "2.10",
+      "type": "waypoint",
+      "x": -9.123,
+      "y": 12.421,
+      "yaw": -1.63,
+      "max_vel": 0.35,
+      "wait_sec": 0.0,
+      "robot_work": false,
+      "stop_turn": false,
+      "narrow_zone": "off"
+    },
+    {
+      "id": 50,
+      "name": "2.11",
+      "type": "waypoint",
+      "x": -9.331,
+      "y": 8.14,
+      "yaw": -1.626,
+      "max_vel": 0.35,
+      "wait_sec": 0.0,
+      "robot_work": false,
+      "stop_turn": false,
+      "narrow_zone": "off"
+    },
+    {
+      "id": 51,
+      "name": "2.12",
+      "type": "waypoint",
+      "x": -9.553,
+      "y": 3.901,
+      "yaw": -1.64,
+      "max_vel": 0.35,
+      "wait_sec": 0.0,
+      "robot_work": false,
+      "stop_turn": false,
+      "narrow_zone": "off"
+    },
+    {
+      "id": 52,
+      "name": "2.13",
+      "type": "waypoint",
+      "x": -9.736,
+      "y": 0.755,
+      "yaw": -1.62,
+      "max_vel": 0.5,
+      "wait_sec": 0.0,
+      "robot_work": false,
+      "stop_turn": true,
+      "narrow_zone": "off"
+    },
+    {
+      "id": 53,
+      "name": "2.15",
+      "type": "waypoint",
+      "x": -3.677,
+      "y": 0.412,
+      "yaw": -0.061,
+      "max_vel": 0.5,
+      "wait_sec": 0.0,
+      "robot_work": false,
+      "stop_turn": false,
+      "narrow_zone": "off"
+    },
+    {
+      "id": 54,
+      "name": "1.19",
+      "type": "waypoint",
+      "x": 13.218,
+      "y": -0.076,
+      "yaw": 0.458,
+      "max_vel": 0.5,
+      "wait_sec": 0.0,
+      "robot_work": false,
+      "stop_turn": false,
+      "narrow_zone": "off"
+    },
+    {
+      "id": 55,
+      "name": "1.20",
+      "type": "waypoint",
+      "x": 13.944,
+      "y": 0.64,
+      "yaw": 1.49,
+      "max_vel": 0.5,
+      "wait_sec": 0.0,
+      "robot_work": false,
+      "stop_turn": false,
+      "narrow_zone": "off"
     }
   ],
   "edges": [
-    {
-      "id": 2,
-      "from_node_id": 2,
-      "to_node_id": 3,
-      "length": 7.499,
-      "type": "straight",
-      "bidirectional": true
-    },
     {
       "id": 9,
       "from_node_id": 9,
@@ -451,18 +664,10 @@
       "bidirectional": false
     },
     {
-      "id": 45,
-      "from_node_id": 14,
-      "to_node_id": 35,
-      "length": 8.313,
-      "type": "straight",
-      "bidirectional": false
-    },
-    {
       "id": 48,
       "from_node_id": 30,
       "to_node_id": 33,
-      "length": 8.577,
+      "length": 8.57,
       "type": "straight",
       "bidirectional": true
     },
@@ -500,17 +705,177 @@
     },
     {
       "id": 54,
-      "from_node_id": 37,
-      "to_node_id": 33,
-      "length": 1.989,
+      "from_node_id": 7,
+      "to_node_id": 37,
+      "length": 1.103,
       "type": "straight",
       "bidirectional": true
     },
     {
       "id": 55,
-      "from_node_id": 35,
-      "to_node_id": 37,
-      "length": 0.838,
+      "from_node_id": 39,
+      "to_node_id": 40,
+      "length": 0.815,
+      "type": "straight",
+      "bidirectional": true
+    },
+    {
+      "id": 56,
+      "from_node_id": 14,
+      "to_node_id": 40,
+      "length": 6.513,
+      "type": "straight",
+      "bidirectional": false
+    },
+    {
+      "id": 57,
+      "from_node_id": 40,
+      "to_node_id": 33,
+      "length": 3.369,
+      "type": "straight",
+      "bidirectional": true
+    },
+    {
+      "id": 58,
+      "from_node_id": 36,
+      "to_node_id": 41,
+      "length": 1.992,
+      "type": "straight",
+      "bidirectional": false
+    },
+    {
+      "id": 59,
+      "from_node_id": 41,
+      "to_node_id": 42,
+      "length": 2.107,
+      "type": "straight",
+      "bidirectional": false
+    },
+    {
+      "id": 60,
+      "from_node_id": 42,
+      "to_node_id": 43,
+      "length": 3.747,
+      "type": "straight",
+      "bidirectional": false
+    },
+    {
+      "id": 61,
+      "from_node_id": 43,
+      "to_node_id": 44,
+      "length": 5.533,
+      "type": "straight",
+      "bidirectional": false
+    },
+    {
+      "id": 62,
+      "from_node_id": 44,
+      "to_node_id": 45,
+      "length": 4.542,
+      "type": "straight",
+      "bidirectional": false
+    },
+    {
+      "id": 63,
+      "from_node_id": 45,
+      "to_node_id": 46,
+      "length": 5.359,
+      "type": "straight",
+      "bidirectional": false
+    },
+    {
+      "id": 64,
+      "from_node_id": 46,
+      "to_node_id": 48,
+      "length": 1.567,
+      "type": "straight",
+      "bidirectional": false
+    },
+    {
+      "id": 65,
+      "from_node_id": 48,
+      "to_node_id": 47,
+      "length": 1.037,
+      "type": "straight",
+      "bidirectional": false
+    },
+    {
+      "id": 66,
+      "from_node_id": 47,
+      "to_node_id": 49,
+      "length": 3.944,
+      "type": "straight",
+      "bidirectional": false
+    },
+    {
+      "id": 67,
+      "from_node_id": 49,
+      "to_node_id": 50,
+      "length": 4.286,
+      "type": "straight",
+      "bidirectional": false
+    },
+    {
+      "id": 68,
+      "from_node_id": 50,
+      "to_node_id": 51,
+      "length": 4.245,
+      "type": "straight",
+      "bidirectional": false
+    },
+    {
+      "id": 69,
+      "from_node_id": 51,
+      "to_node_id": 52,
+      "length": 3.151,
+      "type": "straight",
+      "bidirectional": false
+    },
+    {
+      "id": 70,
+      "from_node_id": 52,
+      "to_node_id": 53,
+      "length": 6.069,
+      "type": "straight",
+      "bidirectional": false
+    },
+    {
+      "id": 71,
+      "from_node_id": 53,
+      "to_node_id": 26,
+      "length": 5.292,
+      "type": "straight",
+      "bidirectional": false
+    },
+    {
+      "id": 72,
+      "from_node_id": 2,
+      "to_node_id": 54,
+      "length": 6.877,
+      "type": "straight",
+      "bidirectional": false
+    },
+    {
+      "id": 73,
+      "from_node_id": 54,
+      "to_node_id": 55,
+      "length": 1.02,
+      "type": "straight",
+      "bidirectional": false
+    },
+    {
+      "id": 74,
+      "from_node_id": 55,
+      "to_node_id": 36,
+      "length": 13.603,
+      "type": "straight",
+      "bidirectional": false
+    },
+    {
+      "id": 75,
+      "from_node_id": 31,
+      "to_node_id": 41,
+      "length": 2.242,
       "type": "straight",
       "bidirectional": false
     }
@@ -534,25 +899,16 @@
   },
   "obstacle_lidar_yaw_offset_deg": 10.0,
   "sequences": {
-    "1": [
-      "M3H-2-6",
-      "1"
-    ],
-    "3": [
-      "3",
-      "M3H-3-1"
-    ],
-    "4": [
-      "4",
-      "M3D-4-1"
+    "M3-B7-13": [
+      "M3-B7-13",
+      "M3-C8-13",
+      "2.6",
+      "T2"
     ],
     "M3-C9-33": [
       "M3-C9-33",
-      "M3-A9-13"
-    ],
-    "M3-B7-13": [
-      "M3-B7-13",
-      "M3-C8-13"
+      "M3-A9-13",
+      "T1"
     ]
   }
 }

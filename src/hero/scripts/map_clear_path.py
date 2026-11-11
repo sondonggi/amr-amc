@@ -10,6 +10,7 @@
 """
 import argparse
 import os
+import sys
 
 import numpy as np
 from scipy.spatial import cKDTree
@@ -30,7 +31,12 @@ def main():
     args = ap.parse_args()
 
     pts = read_pcd(args.input) if args.input.lower().endswith('.pcd') else read_ply(args.input)
-    traj = np.loadtxt(os.path.expanduser(args.traj))[:, 1:4]
+    traj_path = os.path.expanduser(args.traj)
+    if not os.path.isfile(traj_path):
+        sys.exit(f'궤적 파일이 없습니다: {traj_path}\n'
+                 'GLIM 덤프의 traj_lidar.txt 가 있어야 합니다. '
+                 '/tmp 아래 덤프는 재부팅 후 사라집니다.')
+    traj = np.loadtxt(traj_path)[:, 1:4]
     dist, idx = cKDTree(traj[:, :2]).query(pts[:, :2], distance_upper_bound=args.radius)
     near = np.isfinite(dist)
     dz = np.full(len(pts), np.inf)

@@ -10,7 +10,7 @@
 #   기본 출력: src/hero/maps/map/scans.pcd
 #
 # 환경변수(선택):
-#   GLIM_CONFIG (기본 ~/glim_config), GLIM_DUMP(기본 /tmp/glim_offline_dump/run_시각)
+#   GLIM_CONFIG (기본 ~/glim_config), GLIM_DUMP(기본 출력 PCD 옆 glim_dump)
 #   MIN_SUBMAPS / MIN_PATH / MIN_POINTS : QA 합격 기준(공간 크기에 맞게)
 set -euo pipefail
 
@@ -18,9 +18,10 @@ BAG="${1:?사용: glim_offline_map.sh <bag_경로> [출력_pcd]}"
 WS="$(cd "$(dirname "$(readlink -f "$0")")/../../.." && pwd)"
 OUT_PCD="${2:-$WS/src/hero/maps/map/scans.pcd}"
 CONFIG="${GLIM_CONFIG:-$HOME/glim_config}"
-# 매번 새 폴더(타임스탬프) -> 오래된 덤프 혼입/삭제권한 문제 방지.
-# /tmp 아래라 sudo 없이도 항상 쓰기 가능(기존 ~/glim_dump_offline 는 root 소유).
-DUMP="${GLIM_DUMP:-/tmp/glim_offline_dump/run_$(date +%Y%m%d_%H%M%S)}"
+# 궤적(traj_lidar.txt)은 경로 위 점 삭제에 필요하므로, 출력 PCD 옆에 남긴다.
+# /tmp 에만 두면 재부팅 후 map_clear_path 가 실패한다.
+OUT_DIR="$(dirname "$OUT_PCD")"
+DUMP="${GLIM_DUMP:-$OUT_DIR/glim_dump}"
 VOXEL="${VOXEL:-0.05}"
 # 최종 맵은 GLIM 서브맵 덤프가 아니라 'GLIM 최적궤적 + bag 원본스캔 누적(densify)'
 # 으로 만든다(아래 [4/5]). 따라서 QA 의 점수 기준은 서브맵이 아니라 '궤적 품질'
@@ -67,6 +68,8 @@ ros2 run glim_ros glim_rosbag "$BAG" --ros-args \
   -p config_path:="$MAP_CFG" \
   -p dump_path:="$DUMP" \
   -p auto_quit:=true
+cp -f "$DUMP/traj_lidar.txt" "$OUT_DIR/traj_lidar.txt"
+echo "    궤적 저장: $OUT_DIR/traj_lidar.txt"
 
 echo "==> [3/5] QA 검사 (궤적 품질 — 경로/포즈/프레임율)"
 if ! python3 "$SCRIPTS/check_glim_map.py" "$DUMP" \
