@@ -57,6 +57,11 @@ public:
     this->declare_parameter("match_frequency", 5.0);
     this->declare_parameter("min_scan_points", 100);
     this->declare_parameter("ndt_smoothing_alpha", 0.3);
+    // Above ndt_noise_band_m the gap is real odometry drift, not match jitter:
+    // apply ndt_drift_alpha so a long straight cannot outrun the correction.
+    // 0 disables (always ndt_smoothing_alpha).
+    this->declare_parameter("ndt_drift_alpha", 0.0);
+    this->declare_parameter("ndt_noise_band_m", 0.10);
     this->declare_parameter("ndt_score_threshold", 1.0);
     this->declare_parameter("use_local_map_crop", true);
     this->declare_parameter("local_map_radius", 18.0);
@@ -127,6 +132,8 @@ public:
     match_frequency_ = this->get_parameter("match_frequency").as_double();
     min_scan_points_ = this->get_parameter("min_scan_points").as_int();
     smoothing_alpha_ = this->get_parameter("ndt_smoothing_alpha").as_double();
+    drift_alpha_ = this->get_parameter("ndt_drift_alpha").as_double();
+    noise_band_m_ = this->get_parameter("ndt_noise_band_m").as_double();
     ndt_score_threshold_ = this->get_parameter("ndt_score_threshold").as_double();
     use_local_map_crop_ = this->get_parameter("use_local_map_crop").as_bool();
     local_map_radius_ = this->get_parameter("local_map_radius").as_double();
@@ -1288,6 +1295,9 @@ private:
           // Do not boost alpha on a "good" score: that used to snap yaw
           // (alpha 0.75 @ 5 Hz) and make RPP fishtail. Only damp when weak.
           double effective_alpha = smoothing_alpha_;
+          if (drift_alpha_ > smoothing_alpha_ && trans_diff > noise_band_m_) {
+            effective_alpha = drift_alpha_;
+          }
           if (match.score > 0.5) {
             effective_alpha = smoothing_alpha_ * 0.5;
           }
@@ -1343,6 +1353,8 @@ private:
   double match_frequency_;
   int min_scan_points_;
   double smoothing_alpha_;
+  double drift_alpha_{0.0};
+  double noise_band_m_{0.10};
   double ndt_score_threshold_;
   bool use_local_map_crop_{true};
   double local_map_radius_{18.0};

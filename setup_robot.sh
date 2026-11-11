@@ -202,10 +202,10 @@ if ! grep -q "^# ===== AMR (amr_ws) =====" "$HOME/.bashrc" 2>/dev/null; then
 # ===== AMR (amr_ws) =====
 [ -f $WORKSPACE_DIR/install/setup.bash ] && source $WORKSPACE_DIR/install/setup.bash
 export AMR_WS=$WORKSPACE_DIR
-export TURTLEBOT3_MODEL=burger   # turtlebot3 teleop 속도 한계(burger: 0.22 m/s, 2.84 rad/s)
+export TURTLEBOT3_MODEL=burger   # tele 선속도 상한은 scripts/teleop_keyboard.py 에서 1.0 m/s
 
 alias md='ros2 launch md md_robot_node.launch.xml'           # 모터 드라이버만 실행 (/cmd_vel 수신)
-alias tele='ros2 run turtlebot3_teleop teleop_keyboard'      # 키보드 조종 -> /cmd_vel 발행
+alias tele='python3 ~/amr_ws/src/hero/scripts/teleop_keyboard.py'  # 키보드 조종, 선속도 최대 1.0 m/s
 alias amr='cd $WORKSPACE_DIR && ./run_amr.sh'
 alias cw='cd $WORKSPACE_DIR'
 alias cb='cd $WORKSPACE_DIR && colcon build --symlink-install --packages-skip glim glim_ext glim_ros && source install/setup.bash'

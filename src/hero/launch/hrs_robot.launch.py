@@ -68,7 +68,11 @@ def generate_launch_description():
         # 천장+12m 스캔이면 매칭 1회 ~250ms라 4 Hz는 여유가 없다.
         DeclareLaunchArgument("match_frequency", default_value="2.0"),
         DeclareLaunchArgument("min_scan_points", default_value="200"),
-        DeclareLaunchArgument("ndt_smoothing_alpha", default_value="0.4"),
+        DeclareLaunchArgument("ndt_smoothing_alpha", default_value="0.25"), ##0.4 11/10: 정지 중에도 매칭이 4~5cm씩 흔들려 좁은 복도에서 좌우 5~7cm 흔들림
+        # 0.25만 쓰면 긴 직선(T1->M3-C9-33)에서 FAST-LIO 오차를 못 따라가 20~85cm로 벌어지고 1m 넘으면 거부됨(11/10 21:36, 거부 20회).
+        # 차이가 noise_band 보다 크면 실제 드리프트로 보고 drift_alpha 로 빨리 따라간다.
+        DeclareLaunchArgument("ndt_drift_alpha", default_value="0.5"),
+        DeclareLaunchArgument("ndt_noise_band_m", default_value="0.10"),
         DeclareLaunchArgument("ndt_score_threshold", default_value="3.0"),
         DeclareLaunchArgument("use_local_map_crop", default_value="true"),
         DeclareLaunchArgument("local_map_radius", default_value="12.0"),  ##4.0 10/23: 실제 스캔 벤치에서 4m는 0.3m 밀림도 복구 실패 다수
@@ -84,7 +88,7 @@ def generate_launch_description():
         DeclareLaunchArgument("gicp_score_threshold", default_value="1.0"),
         DeclareLaunchArgument("max_correction_trans", default_value="0.30"),
         DeclareLaunchArgument("max_correction_yaw_deg", default_value="8.0"),
-        DeclareLaunchArgument("correction_duration", default_value="0.2"),
+        DeclareLaunchArgument("correction_duration", default_value="0.5"), ##0.2 11/10: 매칭 주기(0.5s) 전체에 나눠 적용해 계단식 보정을 없앤다
         DeclareLaunchArgument("tf_publish_period_ms", default_value="20.0"),
         DeclareLaunchArgument("max_imu_extrapolation_sec", default_value="0.50"),
         DeclareLaunchArgument("max_cloud_odom_sync_error_sec", default_value="0.10"),
@@ -96,8 +100,8 @@ def generate_launch_description():
         DeclareLaunchArgument("map_z_min", default_value="-0.2"),
         DeclareLaunchArgument("map_z_max", default_value="3.5"), ###1.2 10/22, 10/23
         DeclareLaunchArgument("front_stop_enabled", default_value="true"),
-        DeclareLaunchArgument("front_stop_distance", default_value="0.7"), ##0.5
-        DeclareLaunchArgument("front_clear_distance", default_value="0.8"),
+        DeclareLaunchArgument("front_stop_distance", default_value="0.3"), ##0.5
+        DeclareLaunchArgument("front_clear_distance", default_value="0.4"),
         DeclareLaunchArgument("front_stop_angle_deg", default_value="30.0"),
         DeclareLaunchArgument("front_min_valid_range", default_value="0.05"),
         DeclareLaunchArgument("front_lidar_offset_x", default_value="0.22"),
@@ -270,6 +274,8 @@ def generate_launch_description():
                 "match_frequency": float_param("match_frequency"),
                 "min_scan_points": int_param("min_scan_points"),
                 "ndt_smoothing_alpha": float_param("ndt_smoothing_alpha"),
+                "ndt_drift_alpha": float_param("ndt_drift_alpha"),
+                "ndt_noise_band_m": float_param("ndt_noise_band_m"),
                 "ndt_score_threshold": float_param("ndt_score_threshold"),
                 "use_local_map_crop": bool_param("use_local_map_crop"),
                 "local_map_radius": float_param("local_map_radius"),

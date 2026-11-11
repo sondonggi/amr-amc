@@ -226,7 +226,7 @@ def is_map_visible_node(node: Dict[str, Any]) -> bool:
 ALARM_REFRESH_MS = 1000
 WATCHDOG_REFRESH_MS = 5000
 NDT_SCORE_TOPIC = os.environ.get('HERO_HMI_NDT_SCORE_TOPIC', '/ndt_match_score')
-NDT_ALARM_THRESHOLD = float(os.environ.get('HERO_HMI_NDT_ALARM_THRESHOLD', '1.0'))
+NDT_ALARM_THRESHOLD = float(os.environ.get('HERO_HMI_NDT_ALARM_THRESHOLD', '3.0'))
 # 한 샘플만으로 미션을 끊지 않는다. 이 시간 동안 계속 나쁘면 일시정지고,
 # 회복이 이 시간 유지되면 같은 구간을 그대로 재개한다.
 NDT_ALARM_HOLD_SEC = float(os.environ.get('HERO_HMI_NDT_ALARM_HOLD_SEC', '2.0'))
@@ -4865,7 +4865,29 @@ def _disable_virtual_keyboard() -> None:
     os.environ['QT_IM_MODULE'] = 'none'
     os.environ['GTK_IM_MODULE'] = 'none'
     os.environ['XMODIFIERS'] = '@im=none'
+    os.environ['IBUS_USE_PORTAL'] = '0'
     os.environ['NO_AT_BRIDGE'] = '1'
+    # 같은 VNC/디스플레이에서 tele 키 입력이 Onboard 를 깨우지 않게 끈다.
+    for name in ('onboard', 'florence', 'maliit-keyboard', 'qtvirtualkeyboard'):
+        try:
+            subprocess.run(
+                ['pkill', '-x', name],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception:
+            pass
+
+
+def _disable_widget_input_methods(root) -> None:
+    """버튼/포커스마다 가상 자판이 뜨지 않도록 입력기를 끈다."""
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtWidgets import QWidget
+
+    root.setAttribute(Qt.WA_InputMethodEnabled, False)
+    for widget in root.findChildren(QWidget):
+        widget.setAttribute(Qt.WA_InputMethodEnabled, False)
 
 
 def main(args=None) -> int:
@@ -4880,6 +4902,7 @@ def main(args=None) -> int:
 
     app = QApplication(sys.argv)
     window = AmrHmiWindow(ros_node, default_graph_path())
+    _disable_widget_input_methods(window)
     fullscreen = os.environ.get('HERO_HMI_FULLSCREEN', 'true').lower() in (
         '1', 'true', 'yes', 'on',
     )

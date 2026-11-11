@@ -63,6 +63,10 @@ class FrontObstacleStop(Node):
         # 요 흔들림으로 장애물이 ±전방각 밖으로 잠깐 나가 차단이 풀리며 전진하는
         # 것을 막는다.
         self.declare_parameter("clear_angle_margin_deg", 20.0)
+        # 정지 구역(±전방각)은 비었는데 넓힌 가장자리에만 물체가 남은 경우,
+        # 이 시간까지만 차단을 유지한다. 가장자리의 측벽·랙은 차단을 걸지
+        # 않는데 해제만 영원히 막아서, 장애물이 사라져도 출발하지 못했다.
+        self.declare_parameter("clear_margin_hold_sec", 2.0)
         self.declare_parameter("min_clear_hysteresis_m", 0.05)
         self.declare_parameter("narrow_clear_scan_count", 8)
         # /scan 은 base_link 원점이지만, 거리/각도는 "라이다 기준"으로 재야
@@ -94,6 +98,9 @@ class FrontObstacleStop(Node):
         self.clear_scan_count = self.normal_clear_scan_count
         self.clear_angle_margin = math.radians(
             float(self.get_parameter("clear_angle_margin_deg").value)
+        )
+        self.clear_margin_hold = float(
+            self.get_parameter("clear_margin_hold_sec").value
         )
         self.min_clear_hysteresis = float(
             self.get_parameter("min_clear_hysteresis_m").value
@@ -150,9 +157,11 @@ class FrontObstacleStop(Node):
         self.nearest_front: Optional[float] = None
         self.nearest_clear: Optional[float] = None
         self.clear_count = 0
+        self._margin_only_since: Optional[float] = None
         self.last_cmd = Twist()
         self.last_cmd_time = 0.0
         self.last_blocked_log = False
+        self._last_state_publish = 0.0
 
         period = 1.0 / max(stop_publish_hz, 1.0)
         self.create_timer(period, self._on_timer)
@@ -179,6 +188,7 @@ class FrontObstacleStop(Node):
         state_msg = Bool()
         state_msg.data = self.blocked
         self.blocked_pub.publish(state_msg)
+        self._last_state_publish = time.time()
 
     def _filtered_cmd(self, msg: Twist) -> Twist:
         # 비상정지가 최우선이다. 장애물 차단과 달리 제자리 회전도 허용하지 않고
@@ -409,14 +419,32 @@ class FrontObstacleStop(Node):
         previous = self.blocked
 
         if self.blocked:
-            # 해제는 더 넓은 clear 각의 최근접으로만 판정한다. stop 각 밖으로
-            # 잠깐 빠진 장애물 때문에 바로 전진하지 않게 한다.
-            if nearest_clear is None or nearest_clear > self.clear_distance:
+            # 해제는 더 넓은 clear 각의 최근접으로 판정한다. stop 각 밖으로
+            # 잠깐 빠진 장애물 때문에 바로 전진하지 않게 한다. 단 stop 각이
+            # 비어 있고 가장자리에만 남은 상태는 clear_margin_hold 까지만 막는다.
+            front_clear = nearest is None or nearest > self.clear_distance
+            margin_clear = nearest_clear is None or nearest_clear > self.clear_distance
+            now = time.time()
+            if front_clear and not margin_clear:
+                if self._margin_only_since is None:
+                    self._margin_only_since = now
+                if now - self._margin_only_since >= self.clear_margin_hold:
+                    margin_clear = True
+            else:
+                self._margin_only_since = None
+            if front_clear and margin_clear:
                 self.clear_count += 1
                 self.blocked = self.clear_count < self.clear_scan_count
+                if not self.blocked and self._margin_only_since is not None:
+                    self.get_logger().info(
+                        f"front sector clear for {self.clear_margin_hold:.1f}s; "
+                        f"releasing despite edge object at {nearest_clear:.2f}m"
+                    )
             else:
                 self.clear_count = 0
                 self.blocked = True
+            if not self.blocked:
+                self._margin_only_since = None
         else:
             self.blocked = nearest is not None and nearest <= self.stop_distance
             if self.blocked:
@@ -434,6 +462,10 @@ class FrontObstacleStop(Node):
 
     def _on_timer(self) -> None:
         try:
+            # 상태가 바뀔 때만 보내면 한 번 놓친 False 때문에 navi 가 계속
+            # 막힌 줄 알고 서 있을 수 있어, 주기적으로 다시 보낸다.
+            if time.time() - self._last_state_publish >= 1.0:
+                self._publish_blocked_state()
             if self.estop_engaged or self.localization_hold:
                 self.cmd_pub.publish(Twist())
                 return
