@@ -100,8 +100,8 @@ def generate_launch_description():
         DeclareLaunchArgument("map_z_min", default_value="-0.2"),
         DeclareLaunchArgument("map_z_max", default_value="3.5"), ###1.2 10/22, 10/23
         DeclareLaunchArgument("front_stop_enabled", default_value="true"),
-        DeclareLaunchArgument("front_stop_distance", default_value="0.3"), ##0.5
-        DeclareLaunchArgument("front_clear_distance", default_value="0.4"),
+        DeclareLaunchArgument("front_stop_distance", default_value="0.7"),
+        DeclareLaunchArgument("front_clear_distance", default_value="0.8"),
         DeclareLaunchArgument("front_stop_angle_deg", default_value="30.0"),
         DeclareLaunchArgument("front_min_valid_range", default_value="0.05"),
         DeclareLaunchArgument("front_lidar_offset_x", default_value="0.22"),
