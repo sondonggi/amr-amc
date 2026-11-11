@@ -58,6 +58,10 @@ class BellDriverNode(Node):
 
         self.bell_map = self._load_bell_map(self.bell_map_file)
         self.get_logger().info(f"벨 매핑 {len(self.bell_map)}건 로드: {self.bell_map}")
+        # /bell_map_reload 를 놓쳐도(HMI 저장 때 스택이 꺼져 있었음 등) 삭제한
+        # 벨이 계속 호출하지 않도록, 파일이 바뀌면 스스로 다시 읽는다.
+        self._map_mtime = self._file_mtime(self.bell_map_file)
+        self.create_timer(2.0, self._check_map_file)
 
         self.event_pub = self.create_publisher(String, "bell_event", 10)
         self.scan_pub = self.create_publisher(String, "bell_scan", 10)
@@ -166,8 +170,25 @@ class BellDriverNode(Node):
             self._scan_mode_until = 0.0
 
     def _on_map_reload(self, _msg: Empty) -> None:
+        self._map_mtime = self._file_mtime(self.bell_map_file)
         self.bell_map = self._load_bell_map(self.bell_map_file)
         self.get_logger().info(f"벨 매핑 재로드 {len(self.bell_map)}건: {self.bell_map}")
+
+    @staticmethod
+    def _file_mtime(path: str):
+        try:
+            return os.stat(path).st_mtime
+        except OSError:
+            return None
+
+    def _check_map_file(self) -> None:
+        mtime = self._file_mtime(self.bell_map_file)
+        if mtime == self._map_mtime:
+            return
+        self._map_mtime = mtime
+        self.bell_map = self._load_bell_map(self.bell_map_file)
+        self.get_logger().info(
+            f"벨 매핑 파일 변경 감지, 재로드 {len(self.bell_map)}건: {self.bell_map}")
 
     def _now(self) -> float:
         return self.get_clock().now().nanoseconds * 1e-9
