@@ -948,7 +948,41 @@ class LocalNavBridge(Node):
                 start_idx = i + 1
             else:
                 break
+        if start_idx < len(nodes) - 1:
+            start_idx = self._edge_robot_is_on(nodes, start_idx)
         return nodes[start_idx:]
+
+    def _edge_robot_is_on(self, nodes: List[GraphNode], start_idx: int) -> int:
+        """앞에서부터 '통과' 판정이 끊긴 뒤, 로봇이 실제로 올라가 있는 엣지를 찾는다.
+
+        장애물 대기 뒤 재전송처럼 세그먼트 중간에서 다시 경로를 만들 때, 로봇이
+        첫 엣지 연장선 위에 있지 않으면 통과 판정이 거기서 멈춰 출발점부터의
+        경로가 나간다. RPP 는 경로 앞부분 몇 m 안에서만 로봇을 찾으므로
+        "Resulting plan has 0 poses" 로 계속 실패한다.
+        """
+        pose = self._lookup_pose()
+        if pose is None:
+            return start_idx
+        px = pose.pose.position.x
+        py = pose.pose.position.y
+
+        def on_edge(i: int) -> bool:
+            a, b = nodes[i], nodes[i + 1]
+            t, dist, _, _ = self._project_point_on_segment(px, py, a.x, a.y, b.x, b.y)
+            return dist <= MAX_OFF_EDGE_M and -0.05 <= t <= 1.0
+
+        if on_edge(start_idx):
+            return start_idx
+        candidates = [i for i in range(start_idx + 1, len(nodes) - 1) if on_edge(i)]
+        if not candidates:
+            return start_idx
+        q = pose.pose.orientation
+        robot_yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+        for i in candidates:
+            a, b = nodes[i], nodes[i + 1]
+            if math.cos(math.atan2(b.y - a.y, b.x - a.x) - robot_yaw) > 0.0:
+                return i
+        return candidates[0]
 
     def _append_edge_poses(
         self, path: Path, x0: float, y0: float, x1: float, y1: float

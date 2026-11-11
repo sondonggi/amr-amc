@@ -1294,10 +1294,18 @@ private:
 
           // Do not boost alpha on a "good" score: that used to snap yaw
           // (alpha 0.75 @ 5 Hz) and make RPP fishtail. Only damp when weak.
+          // Boost only when two consecutive corrections point the same way:
+          // real drift is persistent, while an ambiguous match (crowd around
+          // the robot, two NDT minima) flips direction and would otherwise
+          // make the pose hop ~0.1m per match.
+          const Eigen::Vector2d diff_xy = t_diff.head<2>();
           double effective_alpha = smoothing_alpha_;
-          if (drift_alpha_ > smoothing_alpha_ && trans_diff > noise_band_m_) {
+          if (drift_alpha_ > smoothing_alpha_ && trans_diff > noise_band_m_ &&
+              prev_diff_xy_.norm() > noise_band_m_ &&
+              diff_xy.dot(prev_diff_xy_) > 0.5 * trans_diff * prev_diff_xy_.norm()) {
             effective_alpha = drift_alpha_;
           }
+          prev_diff_xy_ = diff_xy;
           if (match.score > 0.5) {
             effective_alpha = smoothing_alpha_ * 0.5;
           }
@@ -1355,6 +1363,7 @@ private:
   double smoothing_alpha_;
   double drift_alpha_{0.0};
   double noise_band_m_{0.10};
+  Eigen::Vector2d prev_diff_xy_{Eigen::Vector2d::Zero()};
   double ndt_score_threshold_;
   bool use_local_map_crop_{true};
   double local_map_radius_{18.0};
