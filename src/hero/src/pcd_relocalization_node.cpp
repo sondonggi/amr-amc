@@ -29,6 +29,7 @@
 #include <atomic>
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <cmath>
 #include <fstream>
 #include <sstream>
@@ -90,6 +91,17 @@ public:
     // cuts that load. 0 => publish every extrapolation tick. odom->base is
     // unaffected (still gated to the FAST-LIO stamp).
     this->declare_parameter("map_odom_publish_period_ms", 0.0);
+
+    // Localization-lost detection. A diverged FAST-LIO (few lidar points,
+    // bump) flings the pose off the map within one step; NDT then only sees
+    // an empty local crop and every match is rejected, while readiness used
+    // to stay READY and the robot vanished from the HMI with "no route".
+    this->declare_parameter("fastlio_max_speed", 3.0);
+    this->declare_parameter("fastlio_max_jump", 0.5);
+    this->declare_parameter("max_consecutive_match_failures", 10);
+    // After a loss, only a match this close to the current pose re-arms
+    // readiness; a farther accepted match is still a pose being dragged back.
+    this->declare_parameter("lost_recover_max_trans", 0.2);
 
     // Scan/map preprocessing (helps reject ground/roof + far noise)
     this->declare_parameter("scan_range_min", 0.0);
@@ -153,6 +165,11 @@ public:
     max_cloud_odom_sync_error_sec_ =
         std::max(0.0, this->get_parameter("max_cloud_odom_sync_error_sec").as_double());
     map_odom_publish_period_sec_ = std::max(0.0, this->get_parameter("map_odom_publish_period_ms").as_double() / 1000.0);
+    fastlio_max_speed_ = this->get_parameter("fastlio_max_speed").as_double();
+    fastlio_max_jump_ = this->get_parameter("fastlio_max_jump").as_double();
+    max_consecutive_match_failures_ =
+        std::max(1, static_cast<int>(this->get_parameter("max_consecutive_match_failures").as_int()));
+    lost_recover_max_trans_ = this->get_parameter("lost_recover_max_trans").as_double();
 
     fastlio_odom_frame_ = this->get_parameter("fastlio_odom_frame").as_string();
     fastlio_body_frame_ = this->get_parameter("fastlio_body_frame").as_string();
@@ -745,6 +762,26 @@ private:
         ready ? "READY" : "NOT READY");
   }
 
+  // ERROR level also makes spdlog flush the log file and shows up in the HMI
+  // alarm tab via /rosout.
+  void declareLocalizationLost(const std::string &reason)
+  {
+    if (!localization_ready_.load() || localization_lost_.exchange(true)) return;
+    setLocalizationReady(false);
+    RCLCPP_ERROR(this->get_logger(),
+                 "Localization LOST: %s. Robot held; set initial pose on HMI if it does not recover.",
+                 reason.c_str());
+  }
+
+  void countMatchFailure(const char *what)
+  {
+    const int failures = ++consecutive_match_failures_;
+    if (failures >= max_consecutive_match_failures_) {
+      declareLocalizationLost(
+          std::to_string(failures) + " consecutive match failures (last: " + what + ")");
+    }
+  }
+
   void publishBaseCloud(const sensor_msgs::msg::PointCloud2::SharedPtr &msg)
   {
     if (!publish_base_cloud_ || !base_cloud_pub_) return;
@@ -803,6 +840,7 @@ private:
     has_odom_ = true;
 
     const rclcpp::Time msg_stamp(msg->header.stamp);
+    checkFastlioJump(*msg);
     if (odom_history_.empty() ||
         msg_stamp >= rclcpp::Time(odom_history_.back()->header.stamp)) {
       odom_history_.push_back(msg);
@@ -827,6 +865,39 @@ private:
     }
   }
 
+  // Called with odom_mutex_ held, before the message joins odom_history_.
+  void checkFastlioJump(const nav_msgs::msg::Odometry &msg)
+  {
+    const Eigen::Vector2d pos(msg.pose.pose.position.x, msg.pose.pose.position.y);
+    const rclcpp::Time stamp(msg.header.stamp);
+    const Eigen::Vector2d vel(msg.twist.twist.linear.x, msg.twist.twist.linear.y);
+
+    std::string reason;
+    char buf[160];
+    if (fastlio_max_speed_ > 0.0 && vel.norm() > fastlio_max_speed_) {
+      std::snprintf(buf, sizeof(buf), "FAST-LIO velocity %.2f m/s > %.2f m/s",
+                    vel.norm(), fastlio_max_speed_);
+      reason = buf;
+    } else if (has_prev_fastlio_pos_) {
+      const double dt = (stamp - prev_fastlio_stamp_).seconds();
+      const double step = (pos - prev_fastlio_pos_).norm();
+      // Tiny dt makes step/dt noisy; require a real displacement as well.
+      const bool too_fast = dt > 0.0 && step > 0.15 && step / dt > fastlio_max_speed_;
+      if (dt > 0.0 && dt < 1.0 && (step > fastlio_max_jump_ || too_fast)) {
+        std::snprintf(buf, sizeof(buf), "FAST-LIO pose jumped %.2f m in %.3f s",
+                      step, dt);
+        reason = buf;
+      }
+    }
+    prev_fastlio_pos_ = pos;
+    prev_fastlio_stamp_ = stamp;
+    has_prev_fastlio_pos_ = true;
+
+    if (!reason.empty()) {
+      declareLocalizationLost(reason);
+    }
+  }
+
   void initialposeCallback(const geometry_msgs::msg::PoseWithCovarianceStamped::SharedPtr msg)
   {
     if (!has_odom_) {
@@ -834,6 +905,8 @@ private:
       return;
     }
     setLocalizationReady(false);
+    localization_lost_.store(false);
+    consecutive_match_failures_.store(0);
 
     Eigen::Affine3d map_T_base = Eigen::Affine3d::Identity();
     map_T_base.translation() = Eigen::Vector3d(
@@ -1167,6 +1240,7 @@ private:
     if (static_cast<int>(scan_pre->size()) < min_scan_points_) {
       RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
                            "Scan too small after filter: %zu points", scan_pre->size());
+      countMatchFailure("scan too small");
       return;
     }
 
@@ -1199,6 +1273,17 @@ private:
 
     const auto ndt_t0 = std::chrono::steady_clock::now();
     const std::shared_ptr<NdtTarget> target = acquireNdtTarget(init_guess.translation());
+    if (use_local_map_crop_ && target->full_map && ndt_initialized_) {
+      // No map point within local_map_radius: the pose is off the map. A
+      // full-map NDT from there never converges and took up to 17 s per try.
+      char buf[128];
+      std::snprintf(buf, sizeof(buf), "pose (%.1f, %.1f) is off the map",
+                    init_guess.translation().x(), init_guess.translation().y());
+      declareLocalizationLost(buf);
+      countMatchFailure("off map");
+      publishMatchScore(kOffMapScore);
+      return;
+    }
     const pcl::PointCloud<pcl::PointXYZ>::Ptr &match_map = target->cloud;
     const Eigen::Matrix4f initial_guess_f = init_guess.matrix().cast<float>();
 
@@ -1247,10 +1332,12 @@ private:
         RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
                              "%s did not converge", match.matcher.c_str());
       }
+      countMatchFailure(match.converged ? "score too high" : "not converged");
       return;
     }
 
     if (match.converged) {
+      double accepted_trans_diff = 0.0;
       Eigen::Affine3d map_T_body;
       map_T_body.matrix() = match.final_tf;
       Eigen::Affine3d new_map_to_odom = map_T_body * fastlio_pose.inverse();
@@ -1289,8 +1376,10 @@ private:
                 this->get_logger(), *this->get_clock(), 2000,
                 "Rejecting %s outlier t=%.2fm yaw=%.1fdeg (keep spawn/seed pose)",
                 match.matcher.c_str(), trans_diff, angle_diff * 180.0 / M_PI);
+            countMatchFailure("outlier");
             return;
           }
+          accepted_trans_diff = trans_diff;
 
           // Do not boost alpha on a "good" score: that used to snap yaw
           // (alpha 0.75 @ 5 Hz) and make RPP fishtail. Only damp when weak.
@@ -1337,6 +1426,20 @@ private:
         }
       }
 
+      consecutive_match_failures_.store(0);
+      if (localization_lost_.load()) {
+        if (accepted_trans_diff > lost_recover_max_trans_) {
+          RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 3000,
+                               "Localization still lost: match %.2fm from pose (need <= %.2fm)",
+                               accepted_trans_diff, lost_recover_max_trans_);
+          return;
+        }
+        localization_lost_.store(false);
+        RCLCPP_WARN(this->get_logger(),
+                    "Localization recovered (match %.3fm from pose, score %.4f)",
+                    accepted_trans_diff, match.score);
+      }
+
       // Persist the freshly matched global pose so a restart can auto-recover.
       if (match.score <= last_pose_save_score_max_) {
         Eigen::Affine3d map_T_base = map_T_body * T_imu_to_base_;
@@ -1380,6 +1483,16 @@ private:
   double map_odom_publish_period_sec_{0.0};
   std::chrono::steady_clock::time_point last_map_odom_pub_tp_{};
   bool ndt_initialized_{false};
+
+  double fastlio_max_speed_{3.0};
+  double fastlio_max_jump_{0.5};
+  int max_consecutive_match_failures_{10};
+  double lost_recover_max_trans_{0.2};
+  std::atomic<int> consecutive_match_failures_{0};
+  std::atomic<bool> localization_lost_{false};
+  Eigen::Vector2d prev_fastlio_pos_{Eigen::Vector2d::Zero()};
+  rclcpp::Time prev_fastlio_stamp_{0, 0, RCL_ROS_TIME};
+  bool has_prev_fastlio_pos_{false};
 
   std::string fastlio_odom_frame_;
   std::string fastlio_body_frame_;
@@ -1447,6 +1560,9 @@ private:
     Eigen::Vector3d angular_velocity;
   };
   static constexpr std::size_t kMaxImuHistorySize = 600;
+  // Published as the match score while off the map so the HMI score alarm
+  // (and its localization hold) fires instead of showing a stale score.
+  static constexpr double kOffMapScore = 9999.0;
   std::deque<ImuSample> imu_history_;
   rclcpp::Time latest_imu_stamp_{0, 0, RCL_ROS_TIME};
   std::atomic<bool> has_imu_{false};

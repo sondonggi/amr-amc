@@ -50,7 +50,7 @@ def generate_launch_description():
         package="amr_io",
         executable="status_light",
         name="status_light",
-        output="screen",
+        output="both",
         parameters=[{
             "host": LaunchConfiguration("host"),
             "out_word": ParameterValue(
@@ -78,7 +78,7 @@ def generate_launch_description():
         package="amr_io",
         executable="estop",
         name="estop",
-        output="screen",
+        output="both",
         respawn=True,
         respawn_delay=1.0,
         condition=IfCondition(LaunchConfiguration("estop_enabled")),

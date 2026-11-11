@@ -142,7 +142,7 @@ def generate_launch_description():
             package="robot_state_publisher",
             executable="robot_state_publisher",
             name="robot_state_publisher",
-            output="screen",
+            output="both",
             parameters=[
                 robot_description,
                 {"use_sim_time": False},
@@ -155,7 +155,7 @@ def generate_launch_description():
             package="joint_state_publisher",
             executable="joint_state_publisher",
             name="joint_state_publisher",
-            output="screen",
+            output="both",
         ),
 
         # ===== Motor Driver =====
@@ -165,7 +165,7 @@ def generate_launch_description():
             package="md",
             executable="md_robot_node",
             name="md_robot_node",
-            output="screen",
+            output="both",
             # 모터 시리얼 노드가 죽으면(관측된 SIGSEGV/-11) 모터가 영영 정지하고
             # odom->base_link TF 가 끊겨 워치독이 스택 전체를 재시작(라이다까지
             # 다운)한다. 자동 복구시켜 크래시가 전체 정지로 번지지 않게 한다.
@@ -193,7 +193,7 @@ def generate_launch_description():
             package="md",
             executable="odom_publisher",
             name="odom_publisher",
-            output="screen",
+            output="both",
             # odom 및 odom->base_link TF 발행 노드. 끊기면 워치독이 TF 지연으로
             # 전체 재시작하므로 자동 복구시킨다.
             respawn=True,
@@ -213,7 +213,7 @@ def generate_launch_description():
             package="livox_ros_driver2",
             executable="livox_ros_driver2_node",
             name="livox_lidar_publisher",
-            output="screen",
+            output="both",
             respawn=True,
             respawn_delay=3.0,
             parameters=[
@@ -240,7 +240,7 @@ def generate_launch_description():
             package="fast_lio",
             executable="fastlio_mapping",
             name="fastlio_mapping",
-            output="screen",
+            output="both",
             parameters=[
                 fastlio_config,
                 {
@@ -262,7 +262,7 @@ def generate_launch_description():
             package="hero",
             executable="pcd_relocalization_node",
             name="pcd_relocalization_node",
-            output="screen",
+            output="both",
             parameters=[{
                 "pcd_map_path": LaunchConfiguration("pcd_map_path"),
                 "ndt_resolution": float_param("ndt_resolution"),
@@ -332,7 +332,7 @@ def generate_launch_description():
             package="pointcloud_to_laserscan",
             executable="pointcloud_to_laserscan_node",
             name="pointcloud_to_laserscan_node",
-            output="screen",
+            output="both",
             parameters=[pc2ls_config],
             remappings=[
                 ("cloud_in", LaunchConfiguration("nav2_cloud_topic")),
@@ -349,7 +349,7 @@ def generate_launch_description():
             package="hero",
             executable="front_obstacle_stop.py",
             name="front_obstacle_stop",
-            output="screen",
+            output="both",
             # The whole robot's mobility flows through this gate
             # (/cmd_vel -> /cmd_vel_safe). If it ever dies, auto-restart it so a
             # single transient exception cannot silently disable driving for the
@@ -374,7 +374,7 @@ def generate_launch_description():
             package="nav2_map_server",
             executable="map_server",
             name="map_server",
-            output="screen",
+            output="both",
             parameters=[
                 nav2_param_file,
                 {"yaml_filename": map_file},
@@ -386,7 +386,7 @@ def generate_launch_description():
             package="nav2_lifecycle_manager",
             executable="lifecycle_manager",
             name="lifecycle_manager_localization",
-            output="screen",
+            output="both",
             parameters=[
                 {"use_sim_time": False},
                 {"autostart": True},
@@ -402,7 +402,7 @@ def generate_launch_description():
             package="nav2_controller",
             executable="controller_server",
             name="controller_server",
-            output="screen",
+            output="both",
             respawn=True,
             respawn_delay=2.0,
             parameters=[nav2_param_file, {"use_sim_time": False}],
@@ -411,7 +411,7 @@ def generate_launch_description():
             package="nav2_lifecycle_manager",
             executable="lifecycle_manager",
             name="lifecycle_manager_navigation",
-            output="screen",
+            output="both",
             parameters=[
                 {"use_sim_time": False},
                 {"autostart": True},
@@ -427,6 +427,6 @@ def generate_launch_description():
             package="hero",
             executable="navi.py",
             name="simple_nav2_navigation",
-            output="screen",
+            output="both",
         ),
     ])

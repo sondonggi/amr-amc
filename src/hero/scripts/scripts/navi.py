@@ -819,7 +819,7 @@ class LocalNavBridge(Node):
                 settle = 0
                 # 위치 정지·물리 비상정지로 멈춰 있는 동안은 타임아웃으로
                 # 실패로 미션을 끊지 않는다.
-                if self._io_estop_engaged or self._localization_hold:
+                if self._io_estop_engaged or self._localization_paused:
                     deadline = time.time() + GOAL_TIMEOUT_SEC
                 time.sleep(period)
                 continue
@@ -1437,12 +1437,24 @@ class LocalNavBridge(Node):
         else:
             self.get_logger().info("localization hold released: resuming route")
 
+    @property
+    def _localization_paused(self) -> bool:
+        # 위치 상실(reloc 이 READY 를 내림)도 HMI 위치 정지처럼 멈추고 목적지는
+        # 유지한다. 예전에는 상실 중에도 RPP 가 틀린 위치로 계속 주행했다.
+        return self._localization_hold or not self._localization_ready
+
     def _on_localization_ready(self, msg: Bool) -> None:
         ready = bool(msg.data)
         was_ready = self._localization_ready
         self._localization_ready = ready
+        if ready != was_ready:
+            self._localization_hold_time = time.time()
         if not ready:
             self._publish_zero_cmd_vel()
+            if was_ready and self._nav_state == "navigating":
+                self.get_logger().warn(
+                    "localization lost: holding until it recovers"
+                )
             return
         if (
             not was_ready
@@ -1463,7 +1475,7 @@ class LocalNavBridge(Node):
         if (
             self._obstacle_blocked
             or self._io_estop_engaged
-            or self._localization_hold
+            or self._localization_paused
         ):
             return True
         recent = max(
@@ -1672,6 +1684,8 @@ class LocalNavBridge(Node):
             if blocked:
                 if self._localization_hold:
                     reason = "localization hold"
+                elif not self._localization_ready:
+                    reason = "localization lost"
                 elif self._io_estop_engaged:
                     reason = "emergency stop"
                 else:
@@ -1692,12 +1706,12 @@ class LocalNavBridge(Node):
                     and (
                         self._obstacle_blocked
                         or self._io_estop_engaged
-                        or self._localization_hold
+                        or self._localization_paused
                     )
                 ):
                     self._publish_zero_cmd_vel()
                     time.sleep(0.1)
-                    if self._io_estop_engaged or self._localization_hold:
+                    if self._io_estop_engaged or self._localization_paused:
                         continue
                     if time.time() >= deadline:
                         break
@@ -1714,7 +1728,7 @@ class LocalNavBridge(Node):
                     if (
                         self._obstacle_blocked
                         or self._io_estop_engaged
-                        or self._localization_hold
+                        or self._localization_paused
                     ):
                         break
                     self._publish_zero_cmd_vel()
@@ -2012,15 +2026,16 @@ class LocalNavBridge(Node):
                 return None
             # 전방 장애물 차단 중이면 FollowPath 를 즉시 취소해, 게이트가
             # 잠깐 열리는 순간 돌진하지 않게 한다.
-            if self._obstacle_blocked or self._localization_hold:
+            if self._obstacle_blocked or self._localization_paused:
                 self._cancel_current_goal(wait_for_result=True)
                 self._wait_future(result_future, 1.0)
                 self._publish_zero_cmd_vel()
-                reason = (
-                    "localization hold"
-                    if self._localization_hold
-                    else "front obstacle"
-                )
+                if self._localization_hold:
+                    reason = "localization hold"
+                elif not self._localization_ready:
+                    reason = "localization lost"
+                else:
+                    reason = "front obstacle"
                 self.get_logger().info(
                     f"{reason} during FollowPath; cancel & hold"
                 )

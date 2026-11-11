@@ -37,7 +37,7 @@ def generate_launch_description():
         package="bell_call",
         executable="bell_driver",
         name="bell_driver",
-        output="screen",
+        output="both",
         parameters=[{
             "port": port,
             "bell_map_file": bell_map_file,
@@ -48,7 +48,7 @@ def generate_launch_description():
         package="bell_call",
         executable="call_manager",
         name="call_manager",
-        output="screen",
+        output="both",
         parameters=[{
             "idle_return": idle_return,
             "serve_timeout_sec": serve_timeout,

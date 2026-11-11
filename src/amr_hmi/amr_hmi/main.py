@@ -231,6 +231,8 @@ NDT_ALARM_THRESHOLD = float(os.environ.get('HERO_HMI_NDT_ALARM_THRESHOLD', '3.0'
 # 회복이 이 시간 유지되면 같은 구간을 그대로 재개한다.
 NDT_ALARM_HOLD_SEC = float(os.environ.get('HERO_HMI_NDT_ALARM_HOLD_SEC', '2.0'))
 NDT_ALARM_CLEAR_SEC = float(os.environ.get('HERO_HMI_NDT_ALARM_CLEAR_SEC', '2.0'))
+# 초기 위치 지정 직후 reloc 이 READY 를 잠깐 내리는 것은 상실로 보지 않는다.
+LOCALIZATION_LOST_GRACE_SEC = 3.0
 SLOW_GOAL_PREFIX = 'slow@'
 
 
@@ -296,6 +298,9 @@ class HmiRosNode(Node):
         self._ndt_lock = threading.Lock()
         self._ndt_score: Optional[float] = None
         self._ndt_score_time: Optional[float] = None
+        self._localization_ready: Optional[bool] = None
+        self._localization_ever_ready = False
+        self._localization_not_ready_since: Optional[float] = None
 
         self._obstacle_lock = threading.Lock()
         self._obstacle_distance: Optional[float] = None
@@ -332,6 +337,12 @@ class HmiRosNode(Node):
             NDT_SCORE_TOPIC,
             self._on_ndt_score,
             reliable_qos(),
+        )
+        self.create_subscription(
+            Bool,
+            'localization_ready',
+            self._on_localization_ready,
+            latched_qos(),
         )
         self.create_subscription(
             LaserScan,
@@ -432,6 +443,17 @@ class HmiRosNode(Node):
             return self._ndt_score_time
 
     @property
+    def localization_lost(self) -> bool:
+        """한 번 READY 였다가 잠깐(초기 위치 지정)이 아니게 READY 를 잃은 상태."""
+        with self._ndt_lock:
+            since = self._localization_not_ready_since
+            return (
+                self._localization_ever_ready
+                and since is not None
+                and (time.time() - since) >= LOCALIZATION_LOST_GRACE_SEC
+            )
+
+    @property
     def obstacle_info(self) -> Dict[str, Any]:
         """전방 장애물 상태: blocked/거리(m)/방향(도, +좌 -우)/최신 여부."""
         with self._obstacle_lock:
@@ -514,6 +536,16 @@ class HmiRosNode(Node):
         with self._ndt_lock:
             self._ndt_score = float(msg.data)
             self._ndt_score_time = time.time()
+
+    def _on_localization_ready(self, msg: Bool) -> None:
+        ready = bool(msg.data)
+        with self._ndt_lock:
+            if ready:
+                self._localization_ever_ready = True
+                self._localization_not_ready_since = None
+            elif self._localization_ready is not False:
+                self._localization_not_ready_since = time.time()
+            self._localization_ready = ready
 
     def _on_obstacle_distance(self, msg: Float32) -> None:
         with self._obstacle_lock:
@@ -3282,7 +3314,9 @@ class AmrHmiWindow(QMainWindow):
                 '현재 활성 오류가 없습니다.\n전체 이력은 아래 로그에 유지됩니다.',
             )
 
-        if score is None or not score_fresh:
+        if self.ros_node.localization_lost:
+            self._set_pill(self.pill_loc, '위치인식 상실', 'alert')
+        elif score is None or not score_fresh:
             self._set_pill(self.pill_loc, '위치인식 확인중', 'warn')
         elif score >= NDT_ALARM_THRESHOLD:
             self._set_pill(self.pill_loc, '위치인식 불량', 'alert')

@@ -35,7 +35,7 @@ def generate_launch_description():
             package='amr_hmi',
             executable='amr_hmi',
             name='amr_hmi',
-            output='screen',
+            output='both',
             additional_env=hmi_env,
         ),
     ])
