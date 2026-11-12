@@ -416,6 +416,10 @@ def generate_launch_description():
                 {"use_sim_time": False},
                 {"autostart": True},
                 {"node_names": ["controller_server"]},
+                # navi 가 /tf 를 못 받는 controller_server 를 재시작하면
+                # respawn 된 노드를 다시 configure/activate 한다.
+                {"attempt_respawn_reconnection": True},
+                {"bond_respawn_max_duration": 20.0},
             ],
         ),
 

@@ -167,10 +167,29 @@ wait_for_time_sync() {
   fi
 }
 
+# FastDDS 공유 메모리 전송에서 controller_server 의 /tf 구독만 멈춰 Nav2 가
+# 출발하지 못한 사례가 있어 UDP 전용으로 띄운다. HERO_DDS_SHM=1 이면 기본값.
+configure_dds_transport() {
+  if command -v fastdds >/dev/null 2>&1; then
+    fastdds shm clean >/dev/null 2>&1 || true
+  fi
+  if [[ "${HERO_DDS_SHM:-}" =~ ^(1|true|yes|on)$ ]]; then
+    return
+  fi
+  local profile="$WORKSPACE_DIR/scripts/fastdds_udp.xml"
+  if [[ -f "$profile" ]]; then
+    export FASTRTPS_DEFAULT_PROFILES_FILE="$profile"
+    if (( $(sysctl -n net.core.rmem_max 2>/dev/null || echo 0) < 8388608 )); then
+      echo "WARNING: net.core.rmem_max 가 작아 라이다 점군이 UDP 에서 잘릴 수 있습니다 (/etc/sysctl.d/60-hero-dds.conf 확인)."
+    fi
+  fi
+}
+
 configure_hmi_display
 apply_jetson_performance
 wait_for_time_sync
 cleanup_stale_amr_processes
+configure_dds_transport
 
 export AMR_WS="$WORKSPACE_DIR"
 export HERO_HMI_AUTOSTART_NAV=1

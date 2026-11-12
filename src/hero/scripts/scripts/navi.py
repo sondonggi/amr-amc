@@ -32,6 +32,7 @@ import json
 import math
 import os
 import heapq
+import signal
 import threading
 import time
 from dataclasses import dataclass, field
@@ -40,6 +41,9 @@ from typing import Dict, List, Optional, Tuple
 
 import rclpy
 from action_msgs.msg import GoalStatus
+from lifecycle_msgs.msg import State as LifecycleState
+from lifecycle_msgs.msg import Transition
+from lifecycle_msgs.srv import ChangeState, GetState
 from ament_index_python.packages import get_package_share_directory
 from geometry_msgs.msg import PoseStamped, Twist
 from nav_msgs.msg import Path
@@ -78,6 +82,15 @@ WAYPOINT_ON_ROUTE_M = 0.25
 MAX_OFF_EDGE_M = 0.6
 PATH_RESOLUTION_M = 0.10
 FOLLOW_RETRY_DELAY_SEC = 2.0
+# 장애물·위치정지 없이 FollowPath 가 보내자마자(QUICK_ABORT_SEC 안) 연속
+# abort 되면 controller_server 가 /tf 를 못 받는 상태로 본다(DDS 구독 멈춤:
+# "Transform data too old"). 프로세스를 재시작하면 launch respawn 과
+# lifecycle_manager 의 respawn 재연결로 다시 활성화된다.
+QUICK_ABORT_SEC = 3.0
+QUICK_ABORT_RESTART_COUNT = 4
+CONTROLLER_RESTART_MIN_INTERVAL_SEC = 60.0
+CONTROLLER_PROCESS_PATTERN = "nav2_controller/controller_server"
+CONTROLLER_SELF_ACTIVATE_AFTER_SEC = 10.0
 OBSTACLE_GRACE_SEC = 5.0
 SLOW_GOAL_PREFIX = "slow@"
 NAV_SLOW_MAX_VEL_X = 0.12
@@ -303,6 +316,9 @@ class LocalNavBridge(Node):
         self._localization_hold = False
         self._localization_hold_time = 0.0
         self._localization_ready = False
+        self._last_controller_restart = 0.0
+        self._controller_state_client = None
+        self._controller_change_client = None
         self._nav_state = "idle"
         self._nav_message = ""
 
@@ -1616,6 +1632,7 @@ class LocalNavBridge(Node):
         반환: (True=도달, False=타임아웃, None=취소/실패, deadline).
         """
         attempt = 0
+        quick_aborts = 0
         segment_text = (
             f" segment {segment_index + 1}/{segment_count}"
             if segment_count > 1 else ""
@@ -1670,6 +1687,7 @@ class LocalNavBridge(Node):
             # 전방 장애물로 게이트가 막힌 동안 FollowPath 를 계속 돌리면, 차단이
             # 잠깐 풀리는 순간 RPP 가 쌓아 둔 전진 명령으로 돌진한다. 막히는 즉시
             # 취소하고 해제될 때까지 대기한 뒤 같은 세그먼트를 다시 보낸다.
+            sent_at = time.time()
             status = self._follow_path_once(
                 path, destination_name, deadline, goal_node
             )
@@ -1682,6 +1700,7 @@ class LocalNavBridge(Node):
 
             blocked = self._motion_held()
             if blocked:
+                quick_aborts = 0
                 if self._localization_hold:
                     reason = "localization hold"
                 elif not self._localization_ready:
@@ -1743,6 +1762,14 @@ class LocalNavBridge(Node):
                 "navigating",
                 f"path blocked; waiting to retry ({destination_name})",
             )
+            if time.time() - sent_at < QUICK_ABORT_SEC:
+                quick_aborts += 1
+            else:
+                quick_aborts = 0
+            if quick_aborts >= QUICK_ABORT_RESTART_COUNT:
+                quick_aborts = 0
+                if self._restart_controller_server(destination_name):
+                    continue
             retry_until = time.time() + FOLLOW_RETRY_DELAY_SEC
             while time.time() < retry_until:
                 if self._cancel_requested:
@@ -2073,6 +2100,140 @@ class LocalNavBridge(Node):
             return None
 
         return result.status
+
+    def _restart_controller_server(self, destination_name: str) -> bool:
+        """멈춘 controller_server 를 재시작하고 다시 active 가 될 때까지 기다린다."""
+        now = time.time()
+        if now - self._last_controller_restart < CONTROLLER_RESTART_MIN_INTERVAL_SEC:
+            return False
+        self._last_controller_restart = now
+
+        pids = []
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            try:
+                with open(f"/proc/{entry}/cmdline", "rb") as f:
+                    argv0 = f.read().split(b"\0", 1)[0].decode(errors="ignore")
+            except OSError:
+                continue
+            if argv0.endswith(CONTROLLER_PROCESS_PATTERN):
+                pids.append(int(entry))
+        if not pids:
+            self.get_logger().error("controller_server process not found; cannot restart")
+            return False
+
+        self._publish_zero_cmd_vel()
+        self._log_tf_snapshot()
+        self.get_logger().error(
+            "FollowPath keeps aborting immediately with no obstacle "
+            "(controller_server not receiving /tf?); restarting controller_server "
+            f"pid={pids}"
+        )
+        self._set_state(
+            "navigating",
+            f"restarting path controller; will resume ({destination_name})",
+        )
+        for pid in pids:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+        kill_deadline = time.time() + 3.0
+        while time.time() < kill_deadline and any(
+            os.path.exists(f"/proc/{pid}") for pid in pids
+        ):
+            time.sleep(0.1)
+        for pid in pids:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+        # launch respawn(2s) 뒤 lifecycle_manager 가 재연결해 configure/activate.
+        # 종료 정리(cleaningup) 중에 lifecycle_manager 가 재연결을 시도하면
+        # bringup 을 포기해 새 프로세스가 unconfigured 로 남으므로, 일정 시간 뒤
+        # navi 가 직접 configure/activate 한다.
+        restart_time = time.time()
+        active_deadline = restart_time + 40.0
+        time.sleep(3.0)
+        while time.time() < active_deadline and not self._cancel_requested:
+            state = self._controller_state()
+            if state == LifecycleState.PRIMARY_STATE_ACTIVE:
+                self.get_logger().info("controller_server active again; resuming route")
+                return True
+            if time.time() - restart_time >= CONTROLLER_SELF_ACTIVATE_AFTER_SEC:
+                if state == LifecycleState.PRIMARY_STATE_UNCONFIGURED:
+                    self.get_logger().warn(
+                        "controller_server respawned but left unconfigured; "
+                        "configuring it from navi"
+                    )
+                    self._change_controller_state(Transition.TRANSITION_CONFIGURE)
+                elif state == LifecycleState.PRIMARY_STATE_INACTIVE:
+                    self.get_logger().warn(
+                        "controller_server inactive after respawn; activating it from navi"
+                    )
+                    self._change_controller_state(Transition.TRANSITION_ACTIVATE)
+            self._publish_zero_cmd_vel()
+            time.sleep(0.5)
+        self.get_logger().error("controller_server did not come back active within 40s")
+        return False
+
+    def _log_tf_snapshot(self) -> None:
+        """controller_server 가 TF 를 못 받을 때, 같은 TF 를 navi 는 받고 있는지 남긴다.
+
+        navi 쪽 map->odom 이 최신이면 controller_server 수신 쪽 문제,
+        navi 쪽도 멈춰 있으면 pcd_relocalization_node 발행 쪽 문제다.
+        """
+        now = time.time()
+        ages = []
+        for parent, child in (("map", "odom"), ("odom", "base_link")):
+            try:
+                tf = self.tf_buffer.lookup_transform(parent, child, rclpy.time.Time())
+                stamp = tf.header.stamp.sec + tf.header.stamp.nanosec * 1e-9
+                ages.append(f"{parent}->{child} age={now - stamp:.2f}s")
+            except Exception as exc:
+                ages.append(f"{parent}->{child} unavailable ({type(exc).__name__})")
+        try:
+            publishers = sorted(
+                f"{info.node_namespace.rstrip('/')}/{info.node_name}"
+                for info in self.get_publishers_info_by_topic("/tf")
+            )
+        except Exception:
+            publishers = []
+        self.get_logger().error(
+            "TF snapshot seen by navi: " + ", ".join(ages)
+            + f"; /tf publishers={publishers}"
+        )
+
+    def _controller_active(self) -> bool:
+        return self._controller_state() == LifecycleState.PRIMARY_STATE_ACTIVE
+
+    def _controller_state(self):
+        if self._controller_state_client is None:
+            self._controller_state_client = self.create_client(
+                GetState, "/controller_server/get_state"
+            )
+        if not self._controller_state_client.wait_for_service(timeout_sec=0.5):
+            return None
+        response = self._wait_future(
+            self._controller_state_client.call_async(GetState.Request()), 1.0
+        )
+        return None if response is None else response.current_state.id
+
+    def _change_controller_state(self, transition_id: int) -> bool:
+        if self._controller_change_client is None:
+            self._controller_change_client = self.create_client(
+                ChangeState, "/controller_server/change_state"
+            )
+        if not self._controller_change_client.wait_for_service(timeout_sec=1.0):
+            return False
+        request = ChangeState.Request()
+        request.transition.id = transition_id
+        response = self._wait_future(
+            self._controller_change_client.call_async(request), 15.0
+        )
+        return response is not None and response.success
 
     @staticmethod
     def _wait_future(future, timeout_sec: float):
