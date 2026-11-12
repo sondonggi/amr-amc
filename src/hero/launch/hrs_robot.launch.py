@@ -136,6 +136,8 @@ def generate_launch_description():
         DeclareLaunchArgument("last_pose_file", default_value=last_pose_file),
         DeclareLaunchArgument("last_pose_save_period", default_value="1.0"),
         DeclareLaunchArgument("last_pose_max_age_sec", default_value="0.0"),
+        DeclareLaunchArgument("localization_auto_recovery", default_value="true"),
+        DeclareLaunchArgument("lost_data_recorder", default_value="true"),
 
         # ===== Robot Description =====
         Node(
@@ -241,6 +243,10 @@ def generate_launch_description():
             executable="fastlio_mapping",
             name="fastlio_mapping",
             output="both",
+            # localization_recovery 가 발산한 FAST-LIO 를 종료하면 새로 띄운다.
+            # 크래시로 죽어도 같은 경로로 복구된다.
+            respawn=True,
+            respawn_delay=1.0,
             parameters=[
                 fastlio_config,
                 {
@@ -325,6 +331,26 @@ def generate_launch_description():
                 "last_pose_save_period": float_param("last_pose_save_period"),
                 "last_pose_max_age_sec": float_param("last_pose_max_age_sec"),
             }],
+        ),
+
+        # ===== 위치 상실 자동 복구 / 상실 순간 센서 데이터 저장 =====
+        Node(
+            package="hero",
+            executable="localization_recovery.py",
+            name="localization_recovery",
+            output="both",
+            respawn=True,
+            respawn_delay=2.0,
+            parameters=[{"enabled": bool_param("localization_auto_recovery")}],
+        ),
+        Node(
+            package="hero",
+            executable="lost_data_recorder.py",
+            name="lost_data_recorder",
+            output="both",
+            respawn=True,
+            respawn_delay=2.0,
+            condition=IfCondition(LaunchConfiguration("lost_data_recorder")),
         ),
 
         # ===== PointCloud to LaserScan (for Nav2 costmap) =====

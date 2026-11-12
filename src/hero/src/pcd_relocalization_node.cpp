@@ -234,6 +234,13 @@ public:
         "/localization_ready",
         rclcpp::QoS(rclcpp::KeepLast(1)).reliable().transient_local());
     setLocalizationReady(false);
+    // localization_recovery.py / lost_data_recorder.py 가 구독한다.
+    localization_lost_pub_ = this->create_publisher<std_msgs::msg::Bool>(
+        "/localization_lost",
+        rclcpp::QoS(rclcpp::KeepLast(1)).reliable().transient_local());
+    publishLocalizationLost(false);
+    good_pose_pub_ = this->create_publisher<geometry_msgs::msg::PoseWithCovarianceStamped>(
+        "/localization/good_pose", 10);
     if (publish_base_cloud_) {
       base_cloud_pub_ = this->create_publisher<sensor_msgs::msg::PointCloud2>(base_cloud_topic_, 10);
     }
@@ -768,9 +775,36 @@ private:
   {
     if (!localization_ready_.load() || localization_lost_.exchange(true)) return;
     setLocalizationReady(false);
+    publishLocalizationLost(true);
     RCLCPP_ERROR(this->get_logger(),
                  "Localization LOST: %s. Robot held; set initial pose on HMI if it does not recover.",
                  reason.c_str());
+  }
+
+  void publishLocalizationLost(bool lost)
+  {
+    std_msgs::msg::Bool msg;
+    msg.data = lost;
+    localization_lost_pub_->publish(msg);
+  }
+
+  void publishGoodPose(const Eigen::Affine3d &map_T_base, const rclcpp::Time &stamp, double score)
+  {
+    geometry_msgs::msg::PoseWithCovarianceStamped msg;
+    msg.header.stamp = stamp;
+    msg.header.frame_id = map_frame_;
+    msg.pose.pose.position.x = map_T_base.translation().x();
+    msg.pose.pose.position.y = map_T_base.translation().y();
+    msg.pose.pose.position.z = map_T_base.translation().z();
+    Eigen::Quaterniond q(map_T_base.rotation());
+    q.normalize();
+    msg.pose.pose.orientation.x = q.x();
+    msg.pose.pose.orientation.y = q.y();
+    msg.pose.pose.orientation.z = q.z();
+    msg.pose.pose.orientation.w = q.w();
+    // covariance[0] 에 매칭 점수를 실어 보낸다(복구 노드가 기록용으로 쓴다).
+    msg.pose.covariance[0] = score;
+    good_pose_pub_->publish(msg);
   }
 
   void countMatchFailure(const char *what)
@@ -905,7 +939,9 @@ private:
       return;
     }
     setLocalizationReady(false);
-    localization_lost_.store(false);
+    if (localization_lost_.exchange(false)) {
+      publishLocalizationLost(false);
+    }
     consecutive_match_failures_.store(0);
 
     Eigen::Affine3d map_T_base = Eigen::Affine3d::Identity();
@@ -1435,6 +1471,7 @@ private:
           return;
         }
         localization_lost_.store(false);
+        publishLocalizationLost(false);
         RCLCPP_WARN(this->get_logger(),
                     "Localization recovered (match %.3fm from pose, score %.4f)",
                     accepted_trans_diff, match.score);
@@ -1444,6 +1481,7 @@ private:
       if (match.score <= last_pose_save_score_max_) {
         Eigen::Affine3d map_T_base = map_T_body * T_imu_to_base_;
         saveLastPose(map_T_base, match.score);
+        publishGoodPose(map_T_base, rclcpp::Time(cloud_msg->header.stamp), match.score);
       }
       setLocalizationReady(true);
     }
@@ -1576,6 +1614,8 @@ private:
   rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odom_pub_;
   rclcpp::Publisher<std_msgs::msg::Float32>::SharedPtr ndt_score_pub_;
   rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr localization_ready_pub_;
+  rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr localization_lost_pub_;
+  rclcpp::Publisher<geometry_msgs::msg::PoseWithCovarianceStamped>::SharedPtr good_pose_pub_;
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr base_cloud_pub_;
 
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr cloud_sub_;
