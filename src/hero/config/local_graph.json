@@ -290,7 +290,7 @@
       "id": 37,
       "name": "T2",
       "type": "home",
-      "x": 36.7,
+      "x": 36.89999999999999,
       "y": 12.826,
       "yaw": 3.101,
       "max_vel": 0.5,
@@ -720,7 +720,7 @@
       "id": 54,
       "from_node_id": 7,
       "to_node_id": 37,
-      "length": 1.103,
+      "length": 1.302,
       "type": "straight",
       "bidirectional": true
     },
@@ -899,6 +899,14 @@
       "length": 0.884,
       "type": "straight",
       "bidirectional": true
+    },
+    {
+      "id": 77,
+      "from_node_id": 31,
+      "to_node_id": 56,
+      "length": 3.119,
+      "type": "straight",
+      "bidirectional": false
     }
   ],
   "robots": [
@@ -922,6 +930,7 @@
   "sequences": {
     "M3-B7-13": [
       "M3-B7-13",
+      "M3-C8-13",
       "M3-C8-32",
       "2.6",
       "T2"
@@ -929,7 +938,7 @@
     "M3-C9-33": [
       "M3-C9-33",
       "M3-A9-13",
-      "T2"
+      "T1"
     ]
   }
 }
