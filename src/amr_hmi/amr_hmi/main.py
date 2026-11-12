@@ -1200,6 +1200,7 @@ class AmrHmiWindow(QMainWindow):
     WATCHDOG_FAILURE_LIMIT = 3
     WATCHDOG_RESTART_WINDOW_SEC = 600.0
     WATCHDOG_MAX_RESTARTS = 2
+    CLOCK_JUMP_RESTART_SEC = 5.0
 
     def __init__(self, ros_node: HmiRosNode, graph_path: Path) -> None:
         super().__init__()
@@ -3361,7 +3362,34 @@ class AmrHmiWindow(QMainWindow):
     def _nav_running(self) -> bool:
         return self._process_running(self.nav_process)
 
+    def _detect_clock_jump(self) -> Optional[float]:
+        """벽시계(time.time)가 monotonic 대비 점프한 양(초)을 돌려준다."""
+        offset = time.time() - time.monotonic()
+        previous = getattr(self, '_wall_clock_offset', None)
+        self._wall_clock_offset = offset
+        if previous is None:
+            return None
+        jump = offset - previous
+        return jump if abs(jump) > self.CLOCK_JUMP_RESTART_SEC else None
+
     def _check_nav_watchdog(self) -> None:
+        # 인터넷이 잠깐 붙어 NTP 가 시계를 몇 시간씩 점프시키면 Livox 드라이버가
+        # 96점 패킷 단위로 쪼개 보내고 FAST-LIO 가 발산한다. TF 는 계속 나와
+        # 아래 상태 점검으로는 잡히지 않으므로 스택을 바로 재시작한다.
+        jump = self._detect_clock_jump()
+        if jump is not None:
+            self._watchdog_ignore_until = 0.0
+            self._watchdog_restart_times = []
+            if (
+                self.watchdog_enabled
+                and self._nav_running()
+                and not self._watchdog_recovery_active
+            ):
+                self._watchdog_blocked = False
+                self._begin_watchdog_recovery(
+                    f'시스템 시계 점프 {jump:+.0f}초 (NTP 동기화) - 라이다/위치인식 재시작'
+                )
+                return
         if (
             not self.watchdog_enabled
             or self._watchdog_recovery_active
@@ -4103,11 +4131,11 @@ class AmrHmiWindow(QMainWindow):
         # 버튼이 눌린(체크) 상태 = 장애물 감지 "사용안함" -> 게이트 비활성화.
         self.ros_node.set_obstacle_detection_enabled(not checked)
         self.obstacle_disable_button.setText(
-            '장애물 감지 꺼짐 (3초)' if checked else '장애물 감지 사용안함'
+            '장애물 감지 꺼짐 (5초)' if checked else '장애물 감지 사용안함'
         )
         if checked:
-            self._obstacle_disable_timer.start(3000)
-            self._log('장애물 감지 사용안함(3초 후 자동 복구)')
+            self._obstacle_disable_timer.start(5000)
+            self._log('장애물 감지 사용안함(5초 후 자동 복구)')
         else:
             self._obstacle_disable_timer.stop()
             self._log('장애물 감지 사용함(켜짐)')

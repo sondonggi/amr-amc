@@ -128,8 +128,48 @@ apply_jetson_performance() {
   fi
 }
 
+# 부팅 직후 시계는 지난 종료 시각에서 시작하고, NTP 첫 동기화 때 몇 시간씩
+# 한 번에 점프한다. 주행 스택이 뜬 뒤 점프하면 Livox 드라이버가 패킷(96점)
+# 단위로 쪼개 보내고 FAST-LIO 가 발산해 위치 상실이 된다.
+# 그래서 시계는 ROS 를 띄우기 전에만 맞추고, 운행 중에는 NTP 를 꺼 둔다.
+# (sudo 없이 set-ntp 만 허용: /etc/sudoers.d/hero-timesync)
+wait_for_time_sync() {
+  local timeout="${HERO_TIME_SYNC_TIMEOUT:-30}"
+  if [[ "$timeout" == "0" ]] || ! command -v timedatectl >/dev/null 2>&1; then
+    return
+  fi
+
+  local can_toggle=0
+  if sudo -n timedatectl set-ntp true 2>/dev/null; then
+    can_toggle=1
+  fi
+
+  if [[ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" != "yes" ]]; then
+    echo "시스템 시계 동기화(NTP) 대기 중... (최대 ${timeout}초, 현재 $(date '+%F %T'))"
+    local waited=0
+    while (( waited < timeout )); do
+      if [[ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" == "yes" ]]; then
+        echo "시계 동기화 완료: $(date '+%F %T') (${waited}초 대기)"
+        break
+      fi
+      sleep 2
+      waited=$((waited + 2))
+    done
+    if (( waited >= timeout )); then
+      echo "WARNING: ${timeout}초 안에 시계 동기화가 안 됐습니다(인터넷 없음). 현재 시계로 시작합니다."
+    fi
+  fi
+
+  if (( can_toggle )) && sudo -n timedatectl set-ntp false 2>/dev/null; then
+    echo "운행 중 시계 점프 방지: NTP 자동 동기화 정지 (다음 run_amr.sh 실행 때 다시 맞춥니다)"
+  else
+    echo "WARNING: NTP 를 끌 수 없습니다(sudo 규칙 없음). 운행 중 시계가 점프하면 HMI 워치독이 스택을 재시작합니다."
+  fi
+}
+
 configure_hmi_display
 apply_jetson_performance
+wait_for_time_sync
 cleanup_stale_amr_processes
 
 export AMR_WS="$WORKSPACE_DIR"
