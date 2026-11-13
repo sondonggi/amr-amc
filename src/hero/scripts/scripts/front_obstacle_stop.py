@@ -2,9 +2,12 @@
 """Front obstacle stop gate for cmd_vel.
 
 Subscribes:
-  /cmd_vel           (geometry_msgs/Twist) raw velocity command
+  /cmd_vel           (geometry_msgs/Twist) raw velocity command (자동)
+  /cmd_vel_manual    (geometry_msgs/Twist) 수동 조그 명령 (HMI/조종기)
+  /drive_mode        (std_msgs/String)     auto|manual (latched)
   /scan              (sensor_msgs/LaserScan) front obstacle source
   /io/estop_engaged  (std_msgs/Bool)       물리 비상정지 버튼 (amr_io/estop)
+  /emergency_stop    (std_msgs/Bool)       HMI 비상정지 (latched)
   /localization_hold (std_msgs/Bool)       위치 점수 일시정지 (미션은 유지)
 
 Publishes:
@@ -18,6 +21,11 @@ cmd_vel is forwarded again so the robot resumes on its own.
 물리 비상정지도 같은 방식으로 여기서 막는다. 장애물 차단과 달리 제자리
 회전 예외가 없어 어떤 명령도 통과시키지 않으며, 버튼을 떼면 원래 cmd_vel
 이 다시 흐르므로 주행이 스스로 이어진다.
+
+수동 모드에서는 /cmd_vel 을 버리고 /cmd_vel_manual 만 통과시킨다. 물리·HMI
+비상정지만 막고, 장애물과 위치 상실은 보지 않는다(빼내야 하는 상황이므로).
+조그는 누르고 있는 동안 계속 들어와야 하며, manual_command_timeout_sec 동안
+끊기면 즉시 0 을 낸다(VNC 에서 버튼 뗌 이벤트가 유실돼도 멈추도록).
 """
 
 from __future__ import annotations
@@ -84,6 +92,9 @@ class FrontObstacleStop(Node):
         self.declare_parameter("allow_rotate_in_place", True)
         self.declare_parameter("rotate_in_place_lin_eps", 0.03)
         self.declare_parameter("rotate_in_place_ang_min", 0.05)
+        self.declare_parameter("manual_max_linear", 0.3)
+        self.declare_parameter("manual_max_angular", 0.2)
+        self.declare_parameter("manual_command_timeout_sec", 0.25)
 
         self.stop_distance = float(self.get_parameter("stop_distance_m").value)
         self.clear_distance = float(self.get_parameter("clear_distance_m").value)
@@ -116,6 +127,9 @@ class FrontObstacleStop(Node):
         self.allow_rotate_in_place = bool(self.get_parameter("allow_rotate_in_place").value)
         self.rotate_lin_eps = float(self.get_parameter("rotate_in_place_lin_eps").value)
         self.rotate_ang_min = float(self.get_parameter("rotate_in_place_ang_min").value)
+        self.manual_max_linear = abs(float(self.get_parameter("manual_max_linear").value))
+        self.manual_max_angular = abs(float(self.get_parameter("manual_max_angular").value))
+        self.manual_timeout = float(self.get_parameter("manual_command_timeout_sec").value)
         self.zone_mode = "normal"
         self._apply_distance_hysteresis()
 
@@ -151,6 +165,22 @@ class FrontObstacleStop(Node):
         self.localization_hold = False
         self.create_subscription(
             Bool, "localization_hold", self._on_localization_hold, _latched_qos()
+        )
+        # HMI 비상정지. navi 가 미션을 유지한 채 멈추지만, 수동 모드에서는 navi
+        # 명령이 여기서 버려지므로 게이트가 직접 막아야 한다.
+        self.hmi_estop = False
+        self.create_subscription(
+            Bool, "emergency_stop", self._on_hmi_estop, _latched_qos()
+        )
+        # 운전 모드. latched 라 게이트가 respawn 돼도 수동 모드를 이어받는다.
+        self.manual_mode = False
+        self.last_manual_cmd = Twist()
+        self.last_manual_time = 0.0
+        self.create_subscription(
+            String, "drive_mode", self._on_drive_mode, _latched_qos()
+        )
+        self.create_subscription(
+            Twist, "cmd_vel_manual", self._on_cmd_vel_manual, 10
         )
 
         self.blocked = False
@@ -190,10 +220,21 @@ class FrontObstacleStop(Node):
         self.blocked_pub.publish(state_msg)
         self._last_state_publish = time.time()
 
+    def _estopped(self) -> bool:
+        return self.estop_engaged or self.hmi_estop
+
+    def _manual_cmd(self, msg: Twist) -> Twist:
+        if self._estopped():
+            return Twist()
+        cmd = Twist()
+        cmd.linear.x = max(-self.manual_max_linear, min(self.manual_max_linear, msg.linear.x))
+        cmd.angular.z = max(-self.manual_max_angular, min(self.manual_max_angular, msg.angular.z))
+        return cmd
+
     def _filtered_cmd(self, msg: Twist) -> Twist:
         # 비상정지가 최우선이다. 장애물 차단과 달리 제자리 회전도 허용하지 않고
         # 모든 성분을 0 으로 만든다.
-        if self.estop_engaged or self.localization_hold:
+        if self._estopped() or self.localization_hold:
             return Twist()
         if not self.detection_enabled or not self.blocked:
             return msg
@@ -223,6 +264,45 @@ class FrontObstacleStop(Node):
             self.get_logger().warn("EMERGENCY STOP: cmd_vel gate closed")
         else:
             self.get_logger().info("emergency stop released: cmd_vel gate open")
+
+    def _on_hmi_estop(self, msg: Bool) -> None:
+        engaged = bool(msg.data)
+        if engaged == self.hmi_estop:
+            return
+        self.hmi_estop = engaged
+        if engaged:
+            self.cmd_pub.publish(Twist())
+            self.get_logger().warn("HMI EMERGENCY STOP: cmd_vel gate closed")
+        else:
+            self.get_logger().info("HMI emergency stop released: cmd_vel gate open")
+
+    def _on_drive_mode(self, msg: String) -> None:
+        manual = (msg.data or "").strip().lower() == "manual"
+        if manual == self.manual_mode:
+            return
+        self.manual_mode = manual
+        # 모드가 바뀌는 순간 이전 출처의 명령이 이어지지 않게 비우고 멈춘다.
+        self.last_manual_cmd = Twist()
+        self.last_manual_time = 0.0
+        self.last_cmd = Twist()
+        self.last_cmd_time = 0.0
+        self.cmd_pub.publish(Twist())
+        self.get_logger().warn(
+            "drive mode MANUAL: /cmd_vel ignored, /cmd_vel_manual "
+            f"(<= {self.manual_max_linear:.2f} m/s, {self.manual_max_angular:.2f} rad/s)"
+            if manual
+            else "drive mode AUTO: /cmd_vel_manual ignored"
+        )
+
+    def _on_cmd_vel_manual(self, msg: Twist) -> None:
+        try:
+            if not self.manual_mode:
+                return
+            self.last_manual_cmd = msg
+            self.last_manual_time = time.time()
+            self.cmd_pub.publish(self._manual_cmd(msg))
+        except Exception as exc:
+            self._log_callback_error("cmd_vel_manual", exc)
 
     def _on_localization_hold(self, msg: Bool) -> None:
         held = bool(msg.data)
@@ -318,6 +398,8 @@ class FrontObstacleStop(Node):
 
     def _on_cmd_vel(self, msg: Twist) -> None:
         try:
+            if self.manual_mode:
+                return
             self.last_cmd = msg
             self.last_cmd_time = time.time()
             self.cmd_pub.publish(self._filtered_cmd(msg))
@@ -466,7 +548,16 @@ class FrontObstacleStop(Node):
             # 막힌 줄 알고 서 있을 수 있어, 주기적으로 다시 보낸다.
             if time.time() - self._last_state_publish >= 1.0:
                 self._publish_blocked_state()
-            if self.estop_engaged or self.localization_hold:
+            if self._estopped():
+                self.cmd_pub.publish(Twist())
+                return
+
+            if self.manual_mode:
+                if time.time() - self.last_manual_time > self.manual_timeout:
+                    self.cmd_pub.publish(Twist())
+                return
+
+            if self.localization_hold:
                 self.cmd_pub.publish(Twist())
                 return
 

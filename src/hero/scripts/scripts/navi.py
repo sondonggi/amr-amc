@@ -15,14 +15,17 @@ stops and waits instead of swerving around obstacles.
 
 Subscribes:
   /goal_node           (std_msgs/String)  destination name
-  /emergency_stop      (std_msgs/Bool, latched)
+  /emergency_stop      (std_msgs/Bool, latched) HMI 비상정지 (미션 유지, 해제 시 재개)
+  /drive_mode          (std_msgs/String, latched) auto|manual
+  /navigation_resume   (std_msgs/Empty)   수동 운전 후 같은 목적지 이어서 출발
   /navigation_cancel   (std_msgs/Empty)   cancel current route
   /navigation_reset    (std_msgs/Empty)   ack failed/canceled -> idle
 
 Publishes:
-  /navigation_state    (std_msgs/String)  idle|navigating|arrived|failed|canceled|estoped
+  /navigation_state    (std_msgs/String)  idle|navigating|arrived|failed|canceled
   /current_goal        (std_msgs/String)  active destination name (empty when idle)
   /navigation_message  (std_msgs/String)  human-readable status / error
+  /navigation_resume_pending (std_msgs/Bool, latched) 이어서 출발 대기 여부
   /route_path          (nav_msgs/Path)    active taught route (for HMI/RViz)
 """
 
@@ -301,9 +304,24 @@ class LocalNavBridge(Node):
         self.create_subscription(
             Bool, "localization_hold", self._on_localization_hold, _latched_qos()
         )
+        # 수동 운전 중에는 미션을 유지한 채 멈춘다. 자동으로 돌아와도 사람이
+        # 옮겨 놓은 자리에서 바로 출발하지 않고 /navigation_resume 을 기다린다.
+        self.create_subscription(
+            String, "drive_mode", self._on_drive_mode, _latched_qos()
+        )
+        self.create_subscription(
+            Empty, "navigation_resume", self._on_resume, 10
+        )
+        self.resume_pending_pub = self.create_publisher(
+            Bool, "navigation_resume_pending", _latched_qos()
+        )
 
         self.follow_client = ActionClient(self, FollowPath, "follow_path")
         self._estop_active = False
+        self._estop_time = 0.0
+        self._manual_mode = False
+        self._resume_pending = False
+        self._manual_time = 0.0
         self._goal_lock = threading.Lock()
         self._current_goal_handle = None
         self._nav_thread: Optional[threading.Thread] = None
@@ -350,6 +368,7 @@ class LocalNavBridge(Node):
         self._narrow_zone_active = False
         self._zone_triggered_node_ids = set()
         self._publish_obstacle_zone_profile(False, "startup")
+        self.resume_pending_pub.publish(Bool(data=False))
         # 출발 선속도 완만 상승(ramp) 상태. _begin_speed_ramp() 로 시작하고,
         # _update_dynamic_speed_limit() 타이머가 진행/종료를 처리한다.
         self._ramp_active = False
@@ -824,7 +843,7 @@ class LocalNavBridge(Node):
             f"directly (target {math.degrees(target_yaw):.1f} deg)"
         )
         while rclpy.ok() and time.time() < deadline:
-            if self._cancel_requested or self._estop_active:
+            if self._cancel_requested:
                 self._publish_zero_cmd_vel()
                 return None
 
@@ -835,7 +854,7 @@ class LocalNavBridge(Node):
                 settle = 0
                 # 위치 정지·물리 비상정지로 멈춰 있는 동안은 타임아웃으로
                 # 실패로 미션을 끊지 않는다.
-                if self._io_estop_engaged or self._localization_paused:
+                if self._operator_hold or self._localization_paused:
                     deadline = time.time() + GOAL_TIMEOUT_SEC
                 time.sleep(period)
                 continue
@@ -1229,7 +1248,7 @@ class LocalNavBridge(Node):
         """
         end = time.time() + DEPART_SETTLE_SEC
         while rclpy.ok() and time.time() < end:
-            if self._cancel_requested or self._estop_active:
+            if self._cancel_requested:
                 return
             self._publish_zero_cmd_vel()
             time.sleep(0.05)
@@ -1253,7 +1272,7 @@ class LocalNavBridge(Node):
         )
         previous = time.monotonic()
         while rclpy.ok() and remaining > 0.0:
-            if self._cancel_requested or self._estop_active:
+            if self._cancel_requested:
                 self._publish_zero_cmd_vel()
                 return False
             now = time.monotonic()
@@ -1291,7 +1310,7 @@ class LocalNavBridge(Node):
             f"straight depart after stop-turn at {label}",
         )
         while rclpy.ok() and time.time() < end:
-            if self._cancel_requested or self._estop_active:
+            if self._cancel_requested:
                 self._publish_zero_cmd_vel()
                 return False
             if self._motion_held():
@@ -1410,17 +1429,57 @@ class LocalNavBridge(Node):
     # Callbacks
     # ------------------------------------------------------------------
     def _on_emergency_stop(self, msg: Bool) -> None:
+        # HMI 비상정지도 물리 비상정지처럼 미션을 취소하지 않는다. 멈춰 있다가
+        # 해제되면 같은 구간을 다시 보낸다.
         engaged = bool(msg.data)
         if engaged == self._estop_active:
             return
         self._estop_active = engaged
+        self._estop_time = time.time()
         if engaged:
-            self._stop_navigation_thread()
             self._publish_zero_cmd_vel()
-            self._active_goal_name = ""
-            self._set_state("estoped", "emergency stop engaged")
+            self.get_logger().warn("HMI emergency stop: holding until released")
         else:
-            self._set_state("idle", "emergency stop released")
+            self.get_logger().info("HMI emergency stop released: resuming")
+
+    def _set_resume_pending(self, pending: bool) -> None:
+        if pending == self._resume_pending:
+            return
+        self._resume_pending = pending
+        self._manual_time = time.time()
+        self.resume_pending_pub.publish(Bool(data=pending))
+
+    def _route_active(self) -> bool:
+        return bool(self._nav_thread and self._nav_thread.is_alive())
+
+    def _on_drive_mode(self, msg: String) -> None:
+        manual = (msg.data or "").strip().lower() == "manual"
+        if manual == self._manual_mode:
+            return
+        self._manual_mode = manual
+        self._manual_time = time.time()
+        if manual:
+            self._publish_zero_cmd_vel()
+            if self._route_active():
+                self._set_resume_pending(True)
+            self.get_logger().warn("manual drive: route held until operator resumes")
+        else:
+            if not self._route_active():
+                self._set_resume_pending(False)
+            self.get_logger().info(
+                "auto drive: waiting for operator resume"
+                if self._resume_pending
+                else "auto drive"
+            )
+
+    def _on_resume(self, _msg: Empty) -> None:
+        if self._manual_mode:
+            self.get_logger().warn("resume ignored in manual mode")
+            return
+        if not self._resume_pending:
+            return
+        self._set_resume_pending(False)
+        self.get_logger().info("operator resume: continuing route")
 
     def _on_obstacle_blocked(self, msg: Bool) -> None:
         self._obstacle_blocked = bool(msg.data)
@@ -1452,6 +1511,29 @@ class LocalNavBridge(Node):
             )
         else:
             self.get_logger().info("localization hold released: resuming route")
+
+    @property
+    def _operator_hold(self) -> bool:
+        # 사람이 풀어 줄 때까지 기다리는 정지. 타임아웃으로 미션을 끊지 않는다.
+        return (
+            self._io_estop_engaged
+            or self._estop_active
+            or self._manual_mode
+            or self._resume_pending
+        )
+
+    def _hold_reason(self) -> str:
+        if self._io_estop_engaged or self._estop_active:
+            return "emergency stop"
+        if self._manual_mode:
+            return "manual mode"
+        if self._resume_pending:
+            return "waiting for operator resume"
+        if self._localization_hold:
+            return "localization hold"
+        if not self._localization_ready:
+            return "localization lost"
+        return "front obstacle"
 
     @property
     def _localization_paused(self) -> bool:
@@ -1490,23 +1572,23 @@ class LocalNavBridge(Node):
         """
         if (
             self._obstacle_blocked
-            or self._io_estop_engaged
+            or self._operator_hold
             or self._localization_paused
         ):
             return True
         recent = max(
             self._obstacle_blocked_time,
             self._io_estop_time,
+            self._estop_time,
+            self._manual_time,
             self._localization_hold_time,
         )
         return (time.time() - recent) < OBSTACLE_GRACE_SEC
 
     def _on_cancel(self, _msg: Empty) -> None:
-        if self._estop_active:
-            self.get_logger().warn("cancel ignored while emergency stop active")
-            return
         was_active = self._nav_state in ("navigating", "arrived")
         self._stop_navigation_thread()
+        self._set_resume_pending(False)
         self._publish_robot_work_flags(required=False, done=True)
         self._active_goal_name = ""
         # call_manager 가 현재 미션을 버리도록 canceled 를 먼저 보낸 뒤,
@@ -1516,9 +1598,6 @@ class LocalNavBridge(Node):
         self._set_state("idle", "ready")
 
     def _on_reset(self, _msg: Empty) -> None:
-        if self._estop_active:
-            self.get_logger().warn("reset ignored while emergency stop active")
-            return
         if self._nav_state == "navigating":
             self.get_logger().warn("reset ignored while navigating; use cancel")
             return
@@ -1549,10 +1628,6 @@ class LocalNavBridge(Node):
 
         name, slow_mode = self._parse_goal_name(raw)
         if not name:
-            return
-
-        if self._estop_active:
-            self._set_state("estoped", f"ignored goal '{name}' (estop active)")
             return
 
         if not self._localization_ready:
@@ -1586,6 +1661,9 @@ class LocalNavBridge(Node):
 
         self._stop_navigation_thread(wait=True)
         self._cancel_requested = False
+        # 수동 운전 중 들어온 목적지(호출벨 등)는 받아 두되, 자동 복귀 후
+        # 운영자가 이어서 출발할 때까지 움직이지 않는다.
+        self._set_resume_pending(self._manual_mode)
         self._publish_robot_work_flags(required=False, done=True)
         self._active_goal_name = name
         speed_label = " (slow)" if slow_mode else ""
@@ -1701,14 +1779,7 @@ class LocalNavBridge(Node):
             blocked = self._motion_held()
             if blocked:
                 quick_aborts = 0
-                if self._localization_hold:
-                    reason = "localization hold"
-                elif not self._localization_ready:
-                    reason = "localization lost"
-                elif self._io_estop_engaged:
-                    reason = "emergency stop"
-                else:
-                    reason = "front obstacle"
+                reason = self._hold_reason()
                 # 비상정지는 사람이 풀어줄 때까지 기다려야 하므로 남은 시간을
                 # 계속 밀어준다. 장애물처럼 한 번만 연장하면 버튼을 오래 잡고
                 # 있을 때 타임아웃으로 실패 처리된다.
@@ -1724,13 +1795,13 @@ class LocalNavBridge(Node):
                     and not self._cancel_requested
                     and (
                         self._obstacle_blocked
-                        or self._io_estop_engaged
+                        or self._operator_hold
                         or self._localization_paused
                     )
                 ):
                     self._publish_zero_cmd_vel()
                     time.sleep(0.1)
-                    if self._io_estop_engaged or self._localization_paused:
+                    if self._operator_hold or self._localization_paused:
                         continue
                     if time.time() >= deadline:
                         break
@@ -1746,7 +1817,7 @@ class LocalNavBridge(Node):
                         return None, deadline
                     if (
                         self._obstacle_blocked
-                        or self._io_estop_engaged
+                        or self._operator_hold
                         or self._localization_paused
                     ):
                         break
@@ -2053,16 +2124,15 @@ class LocalNavBridge(Node):
                 return None
             # 전방 장애물 차단 중이면 FollowPath 를 즉시 취소해, 게이트가
             # 잠깐 열리는 순간 돌진하지 않게 한다.
-            if self._obstacle_blocked or self._localization_paused:
+            if (
+                self._obstacle_blocked
+                or self._operator_hold
+                or self._localization_paused
+            ):
                 self._cancel_current_goal(wait_for_result=True)
                 self._wait_future(result_future, 1.0)
                 self._publish_zero_cmd_vel()
-                if self._localization_hold:
-                    reason = "localization hold"
-                elif not self._localization_ready:
-                    reason = "localization lost"
-                else:
-                    reason = "front obstacle"
+                reason = self._hold_reason()
                 self.get_logger().info(
                     f"{reason} during FollowPath; cancel & hold"
                 )

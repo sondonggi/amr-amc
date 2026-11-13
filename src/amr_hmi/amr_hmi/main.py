@@ -31,7 +31,7 @@ from rclpy.qos import (
     qos_profile_sensor_data,
 )
 from rcl_interfaces.msg import Log as RosLog
-from geometry_msgs.msg import PoseWithCovarianceStamped
+from geometry_msgs.msg import PoseWithCovarianceStamped, Twist
 from nav_msgs.msg import Odometry
 from nav_msgs.msg import Path as NavPath
 from sensor_msgs.msg import LaserScan
@@ -235,6 +235,13 @@ NDT_ALARM_CLEAR_SEC = float(os.environ.get('HERO_HMI_NDT_ALARM_CLEAR_SEC', '2.0'
 # 초기 위치 지정 직후 reloc 이 READY 를 잠깐 내리는 것은 상실로 보지 않는다.
 LOCALIZATION_LOST_GRACE_SEC = 3.0
 SLOW_GOAL_PREFIX = 'slow@'
+JOG_PUBLISH_MS = 50
+# (이름, 선속도 m/s, 각속도 rad/s). 상한은 게이트가 0.3 m/s, 0.2 rad/s 로 다시 강제한다.
+JOG_SPEEDS = (
+    ('저속', 0.10, 0.10),
+    ('중속', 0.20, 0.15),
+    ('고속', 0.30, 0.20),
+)
 
 
 # ----------------------------------------------------------------------
@@ -268,6 +275,19 @@ class HmiRosNode(Node):
             Bool, 'localization_hold', latched_qos()
         )
         self.set_localization_hold(False)
+        # 운전 모드(auto|manual). latched 라 게이트·navi 가 respawn 돼도 이어받는다.
+        # HMI 가 새로 뜨면 자동으로 시작한다(navi 는 이어서 출발 대기를 유지).
+        self.drive_mode_pub = self.create_publisher(
+            String, 'drive_mode', latched_qos()
+        )
+        self.manual_cmd_pub = self.create_publisher(Twist, 'cmd_vel_manual', 10)
+        self.resume_pub = self.create_publisher(Empty, 'navigation_resume', 10)
+        self._resume_pending = False
+        self.create_subscription(
+            Bool, 'navigation_resume_pending', self._on_resume_pending,
+            latched_qos(),
+        )
+        self.set_drive_mode('auto')
         self.bell_scan_mode_pub = self.create_publisher(
             Bool, 'bell_scan_mode', 10
         )
@@ -608,6 +628,7 @@ class HmiRosNode(Node):
         if msg.name == self.get_name() and (
             str(msg.msg).startswith('HMI emergency stop:')
             or str(msg.msg).startswith('HMI obstacle detection:')
+            or str(msg.msg).startswith('HMI drive mode:')
         ):
             return
         severity = ros_severity_name(msg.level)
@@ -621,6 +642,18 @@ class HmiRosNode(Node):
             return
         component, severity, message = candidate
         self.enqueue_error(component, severity, message, 'rosout')
+
+    def _on_resume_pending(self, msg: Bool) -> None:
+        self._resume_pending = bool(msg.data)
+        self._notify_nav_update()
+
+    @property
+    def resume_pending(self) -> bool:
+        return self._resume_pending
+
+    @property
+    def physical_estop(self) -> bool:
+        return self._physical_estop
 
     def _on_physical_estop(self, msg: Bool) -> None:
         engaged = bool(msg.data)
@@ -703,6 +736,22 @@ class HmiRosNode(Node):
         self.get_logger().warn(
             f'HMI emergency stop: {"ON" if enabled else "OFF"}'
         )
+
+    def set_drive_mode(self, mode: str) -> None:
+        msg = String()
+        msg.data = mode
+        self.drive_mode_pub.publish(msg)
+        self.get_logger().warn(f'HMI drive mode: {mode.upper()}')
+
+    def publish_manual_cmd(self, linear: float, angular: float) -> None:
+        msg = Twist()
+        msg.linear.x = float(linear)
+        msg.angular.z = float(angular)
+        self.manual_cmd_pub.publish(msg)
+
+    def resume_navigation(self) -> None:
+        self.resume_pub.publish(Empty())
+        self.get_logger().info('HMI navigation resume published')
 
     def complete_serving(self, station: str = '') -> None:
         msg = String()
@@ -1213,6 +1262,14 @@ class AmrHmiWindow(QMainWindow):
         self.selected_node: Optional[Dict[str, Any]] = None
         self.pending_goal_node: Optional[Dict[str, Any]] = None
         self.drive_mode = 'auto'
+        # 수동 조그: 버튼을 누르고 있는 동안만 JOG_PUBLISH_MS 주기로 발행한다.
+        # 게이트는 MANUAL_TIMEOUT 동안 끊기면 멈추므로 뗌 이벤트가 유실돼도 선다.
+        self._jog_button: Optional[QPushButton] = None
+        self._jog_dir = (0.0, 0.0)
+        self._jog_speed_index = 0
+        self._jog_timer = QTimer(self)
+        self._jog_timer.setInterval(JOG_PUBLISH_MS)
+        self._jog_timer.timeout.connect(self._on_jog_timer)
         self._station_page = 0
         self.last_goal: Optional[str] = None
         # ---- 시퀀스 편집(호출벨별 경유점 정의) 상태 --------------------
@@ -1322,6 +1379,9 @@ class AmrHmiWindow(QMainWindow):
         self.tabs.tabBar().setExpanding(True)
         self.home_tab = self._build_operation_tab()
         self.tabs.addTab(self.home_tab, '홈')
+        self.manual_tab = self._build_manual_tab()
+        self.tabs.addTab(self.manual_tab, '수동')
+        self.tabs.currentChanged.connect(lambda _index: self._stop_jog())
         self.sequence_tab = self._build_sequence_tab()
         self.tabs.addTab(self.sequence_tab, '시퀀스')
         self.alarm_tab = self._build_alarm_tab()
@@ -1348,6 +1408,15 @@ class AmrHmiWindow(QMainWindow):
         self.pill_obstacle.setObjectName('Pill')
         for pill in (self.pill_loc, self.pill_obstacle):
             header.addWidget(pill)
+
+        # 운전 모드도 모든 탭에서 바로 바꿀 수 있게 헤더에 둔다.
+        self.mode_button = QPushButton('자동 운전')
+        self.mode_button.setObjectName('ModeButton')
+        self.mode_button.setProperty('manual', 'false')
+        self.mode_button.setFixedSize(100, 44)
+        self.mode_button.setToolTip('자동/수동 운전 전환')
+        self.mode_button.clicked.connect(self._on_mode_button)
+        header.addWidget(self.mode_button)
 
         # E-stop lives in the header so it is reachable from every tab.
         self.estop_button = QPushButton('비상정지')
@@ -1517,6 +1586,270 @@ class AmrHmiWindow(QMainWindow):
         layout.addWidget(right, stretch=4)
         self._update_selection_ui()
         return tab
+
+    # ----- 수동 탭 (누르는 동안만 움직이는 조그) -------------------------
+    def _build_manual_tab(self) -> QWidget:
+        tab = QWidget()
+        tab.setObjectName('TabPage')
+        layout = QHBoxLayout(tab)
+        layout.setContentsMargins(6, 6, 6, 6)
+        layout.setSpacing(8)
+
+        pad_card = self._card()
+        pad_layout = QVBoxLayout(pad_card)
+        pad_layout.setContentsMargins(8, 8, 8, 8)
+        pad_layout.setSpacing(6)
+        pad_layout.addWidget(self._title('조그 — 누르고 있는 동안만 이동'))
+
+        grid = QGridLayout()
+        grid.setSpacing(8)
+        # (행, 열, 표시, 선속도 부호, 각속도 부호). 후진 대각은 차량 후진처럼
+        # 뒤쪽이 화살표 방향으로 가도록 각속도 부호를 뒤집는다.
+        jog_defs = (
+            (0, 0, '↖', 1.0, 1.0),
+            (0, 1, '▲\n전진', 1.0, 0.0),
+            (0, 2, '↗', 1.0, -1.0),
+            (1, 0, '⟲\n좌회전', 0.0, 1.0),
+            (1, 2, '⟳\n우회전', 0.0, -1.0),
+            (2, 0, '↙', -1.0, -1.0),
+            (2, 1, '▼\n후진', -1.0, 0.0),
+            (2, 2, '↘', -1.0, 1.0),
+        )
+        self.jog_buttons: List[QPushButton] = []
+        for row, col, text, lin, ang in jog_defs:
+            button = QPushButton(text)
+            button.setObjectName('JogButton')
+            button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+            button.setMinimumSize(84, 72)
+            button.setAutoRepeat(False)
+            button.pressed.connect(
+                lambda b=button, l=lin, a=ang: self._start_jog(b, l, a)
+            )
+            button.released.connect(self._stop_jog)
+            grid.addWidget(button, row, col)
+            self.jog_buttons.append(button)
+        self.jog_center_label = QLabel('정지')
+        self.jog_center_label.setObjectName('JogCenter')
+        self.jog_center_label.setAlignment(Qt.AlignCenter)
+        self.jog_center_label.setWordWrap(True)
+        grid.addWidget(self.jog_center_label, 1, 1)
+        pad_layout.addLayout(grid, stretch=1)
+        layout.addWidget(pad_card, stretch=5)
+
+        side = self._card()
+        side_layout = QVBoxLayout(side)
+        side_layout.setContentsMargins(8, 8, 8, 8)
+        side_layout.setSpacing(8)
+
+        self.manual_state_label = QLabel()
+        self.manual_state_label.setObjectName('StateBig')
+        self.manual_state_label.setAlignment(Qt.AlignCenter)
+        self.manual_state_label.setWordWrap(True)
+        self.manual_state_label.setMinimumHeight(48)
+        side_layout.addWidget(self.manual_state_label)
+
+        speed_row = QHBoxLayout()
+        speed_row.setSpacing(6)
+        self.jog_speed_buttons: List[QPushButton] = []
+        for index, (label, lin, ang) in enumerate(JOG_SPEEDS):
+            button = QPushButton(f'{label}\n{lin:.1f} m/s')
+            button.setObjectName('SpeedButton')
+            button.setCheckable(True)
+            button.setFixedHeight(48)
+            button.clicked.connect(lambda _c=False, i=index: self._set_jog_speed(i))
+            speed_row.addWidget(button)
+            self.jog_speed_buttons.append(button)
+        side_layout.addLayout(speed_row)
+
+        self.manual_info_label = QLabel()
+        self.manual_info_label.setObjectName('AlarmDetail')
+        self.manual_info_label.setWordWrap(True)
+        side_layout.addWidget(self.manual_info_label)
+        side_layout.addStretch(1)
+
+        spawn_caption = QLabel('스폰 — 로봇을 세운 위치로 초기 위치 재설정')
+        spawn_caption.setObjectName('FieldLabel')
+        side_layout.addWidget(spawn_caption)
+        spawn_row = QHBoxLayout()
+        spawn_row.setSpacing(6)
+        self.manual_spawn_combo = QComboBox()
+        self.manual_spawn_combo.setFixedHeight(40)
+        self.manual_spawn_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self._configure_scroll_combo(self.manual_spawn_combo)
+        self.manual_spawn_btn = QPushButton('스폰')
+        self.manual_spawn_btn.setObjectName('SecondaryButton')
+        self.manual_spawn_btn.setFixedSize(72, 40)
+        self.manual_spawn_btn.clicked.connect(self._spawn_from_manual_tab)
+        spawn_row.addWidget(self.manual_spawn_combo, stretch=1)
+        spawn_row.addWidget(self.manual_spawn_btn)
+        side_layout.addLayout(spawn_row)
+
+        hint = QLabel('장애물 감지 미적용 · 최대 0.3 m/s, 회전 0.2 rad/s')
+        hint.setObjectName('HintLabel')
+        hint.setWordWrap(True)
+        side_layout.addWidget(hint)
+
+        self.manual_mode_button = QPushButton('수동 운전 시작')
+        self.manual_mode_button.setObjectName('PrimaryButton')
+        self.manual_mode_button.setFixedHeight(52)
+        self.manual_mode_button.clicked.connect(self._on_mode_button)
+        side_layout.addWidget(self.manual_mode_button)
+        layout.addWidget(side, stretch=4)
+
+        self._set_jog_speed(0)
+        self._manual_ui_timer = QTimer(self)
+        self._manual_ui_timer.timeout.connect(self._update_manual_panel)
+        self._manual_ui_timer.start(250)
+        return tab
+
+    def _set_jog_speed(self, index: int) -> None:
+        self._jog_speed_index = index
+        for i, button in enumerate(self.jog_speed_buttons):
+            button.setChecked(i == index)
+
+    def _jog_allowed(self) -> bool:
+        return (
+            self.drive_mode == 'manual'
+            and not self.estop_active
+            and not self.ros_node.physical_estop
+        )
+
+    def _start_jog(self, button: QPushButton, linear: float, angular: float) -> None:
+        if not self._jog_allowed():
+            return
+        self._jog_button = button
+        self._jog_dir = (linear, angular)
+        self._on_jog_timer()
+        self._jog_timer.start()
+
+    def _stop_jog(self) -> None:
+        if getattr(self, '_jog_button', None) is None:
+            return
+        self._jog_button = None
+        self._jog_dir = (0.0, 0.0)
+        self._jog_timer.stop()
+        for _ in range(3):
+            self.ros_node.publish_manual_cmd(0.0, 0.0)
+        self._update_manual_panel()
+
+    def _on_jog_timer(self) -> None:
+        button = self._jog_button
+        if button is None or not button.isDown() or not self._jog_allowed():
+            self._stop_jog()
+            return
+        _label, lin, ang = JOG_SPEEDS[self._jog_speed_index]
+        self.ros_node.publish_manual_cmd(self._jog_dir[0] * lin, self._jog_dir[1] * ang)
+        self._update_manual_panel()
+
+    def changeEvent(self, event) -> None:
+        if event.type() == event.ActivationChange and not self.isActiveWindow():
+            self._stop_jog()
+        super().changeEvent(event)
+
+    def _on_mode_button(self) -> None:
+        if self.drive_mode == 'manual':
+            self._exit_manual_mode()
+        else:
+            self._enter_manual_mode()
+
+    def _enter_manual_mode(self) -> None:
+        lines = ['수동 운전으로 전환합니다.']
+        if self.ros_node.nav_state == 'navigating':
+            lines.append('진행 중인 이동은 일시정지되며, 자동 복귀 후 "이어서 출발"로 재개합니다.')
+        lines.append('수동 운전 중에는 장애물 감지와 위치 정지가 적용되지 않습니다.')
+        reply = QMessageBox.question(
+            self, '수동 운전', '\n'.join(lines),
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
+        self._set_drive_mode('manual')
+        self.tabs.setCurrentWidget(self.manual_tab)
+
+    def _exit_manual_mode(self) -> None:
+        if self.ros_node.localization_lost:
+            QMessageBox.warning(
+                self,
+                '자동 복귀',
+                '위치인식이 상실된 상태입니다.\n관리 탭에서 위치를 지정한 뒤 자동으로 전환하세요.',
+            )
+            return
+        self._set_drive_mode('auto')
+        if self.ros_node.resume_pending:
+            self.tabs.setCurrentWidget(self.home_tab)
+
+    def _set_drive_mode(self, mode: str) -> None:
+        self._stop_jog()
+        self.drive_mode = mode
+        self.pending_goal_node = None
+        self.ros_node.set_drive_mode(mode)
+        self._log('수동 운전 전환' if mode == 'manual' else '자동 운전 복귀')
+        self._update_mode_ui()
+        self._update_selection_ui()
+        self.refresh_status()
+
+    def _update_mode_ui(self) -> None:
+        manual = self.drive_mode == 'manual'
+        self.mode_button.setText('수동 운전' if manual else '자동 운전')
+        self._set_button_property(self.mode_button, 'manual', 'true' if manual else 'false')
+        self.manual_mode_button.setText('자동 운전 복귀' if manual else '수동 운전 시작')
+        self._update_manual_panel()
+
+    def _set_button_property(self, widget: QWidget, name: str, value: str) -> None:
+        if widget.property(name) == value:
+            return
+        widget.setProperty(name, value)
+        widget.style().unpolish(widget)
+        widget.style().polish(widget)
+
+    def _update_manual_panel(self) -> None:
+        if getattr(self, 'manual_state_label', None) is None:
+            return
+        allowed = self._jog_allowed()
+        for button in self.jog_buttons:
+            button.setEnabled(allowed)
+        jogging = self._jog_button is not None
+        self.manual_spawn_btn.setEnabled(not jogging)
+        if self.drive_mode != 'manual':
+            state, style = '자동 운전 중\n수동 운전 시작을 누르세요', None
+            center = '자동'
+        elif not allowed:
+            state, style = '비상정지 중 — 이동 불가', 'estop'
+            center = '정지'
+        elif jogging:
+            _label, lin, ang = JOG_SPEEDS[self._jog_speed_index]
+            v = self._jog_dir[0] * lin
+            w = self._jog_dir[1] * ang
+            state, style = '수동 운전 · 이동 중', 'manual'
+            center = f'{v:+.2f} m/s\n{w:+.2f} rad/s'
+        else:
+            state, style = '수동 운전 · 정지', 'manual'
+            center = '정지'
+        if self.drive_mode == 'manual' and self.ros_node.resume_pending:
+            goal = self.ros_node.current_goal or self.last_goal or ''
+            state += f'\n{goal} 이동 보류 중' if goal else '\n이동 보류 중'
+        self._set_label_text(self.manual_state_label, state)
+        self._set_button_property(self.manual_state_label, 'state', style or '')
+        self._set_label_text(self.jog_center_label, center)
+
+        info = self.ros_node.obstacle_info
+        distance = info.get('distance')
+        if not info.get('fresh'):
+            obstacle = '확인 불가'
+        elif distance is None or distance < 0.0:
+            obstacle = '없음'
+        else:
+            obstacle = f'{distance:.2f} m'
+        estop = (
+            '물리 비상정지' if self.ros_node.physical_estop
+            else 'HMI 비상정지' if self.estop_active
+            else '정상'
+        )
+        loc = '상실' if self.ros_node.localization_lost else '정상'
+        self._set_label_text(
+            self.manual_info_label,
+            f'전방 장애물  {obstacle}    위치인식  {loc}\n비상정지  {estop}',
+        )
 
     # ----- 시퀀스 탭 (호출벨별 시퀀스 편집기) ---------------------------
     def _build_sequence_tab(self) -> QWidget:
@@ -2252,7 +2585,7 @@ class AmrHmiWindow(QMainWindow):
         self.home_spawn_btn.clicked.connect(self.spawn_from_home)
         spawn_row.addWidget(self.home_spawn_combo, stretch=1)
         spawn_row.addWidget(self.home_spawn_btn)
-        route_layout.addWidget(self._title('홈 스폰 (초기 위치 재설정)'))
+        route_layout.addWidget(self._title('홈·스테이션 스폰 (초기 위치 재설정)'))
         route_layout.addLayout(spawn_row)
         route_layout.addStretch(1)
         right.addWidget(self.edit_card, stretch=1)
@@ -2588,6 +2921,41 @@ class AmrHmiWindow(QMainWindow):
             QLabel#StateBig[state="estop"] {
                 border: 2px solid #b91c1c;
                 color: #fca5a5;
+            }
+            QLabel#StateBig[state="manual"] {
+                border: 2px solid #f59e0b;
+                color: #fcd34d;
+            }
+            QPushButton#ModeButton {
+                font-size: 15px;
+                padding: 4px 6px;
+            }
+            QPushButton#ModeButton[manual="true"] {
+                background: #0f1729;
+                border: 2px solid #f59e0b;
+                color: #fcd34d;
+            }
+            QPushButton#JogButton {
+                border-radius: 14px;
+                font-size: 22px;
+                font-weight: 800;
+            }
+            QLabel#JogCenter {
+                background: #0a1020;
+                border: 2px dashed #334155;
+                border-radius: 14px;
+                color: #e2e8f0;
+                font-size: 16px;
+                font-weight: 700;
+            }
+            QPushButton#SpeedButton {
+                font-size: 14px;
+                padding: 2px 4px;
+            }
+            QPushButton#SpeedButton:checked {
+                background: #1d4ed8;
+                border: 2px solid #60a5fa;
+                color: #ffffff;
             }
             QPushButton#StatusResetButton {
                 background: #7f1d1d;
@@ -3037,11 +3405,20 @@ class AmrHmiWindow(QMainWindow):
     def _station_nodes(self) -> List[Dict[str, Any]]:
         return self._nodes_of_type('station')
 
+    def _spawn_nodes(self) -> List[Dict[str, Any]]:
+        return self._home_nodes() + self._station_nodes()
+
     def _populate_spawn_combos(self) -> None:
-        nodes = self._home_nodes() or self._station_nodes()
-        names = [n.get('name', '') for n in nodes]
-        self.home_spawn_combo.clear()
-        self.home_spawn_combo.addItems(names)
+        for combo in (self.home_spawn_combo, self.manual_spawn_combo):
+            selected = combo.currentData()
+            combo.clear()
+            for label, nodes in (('홈', self._home_nodes()), ('스테이션', self._station_nodes())):
+                for node in nodes:
+                    name = node.get('name', '')
+                    combo.addItem(f'{name} · {label}', name)
+            index = combo.findData(selected)
+            if index >= 0:
+                combo.setCurrentIndex(index)
 
     def _populate_quick_buttons(self) -> None:
         self._clear_layout(self.quick_layout)
@@ -3091,26 +3468,35 @@ class AmrHmiWindow(QMainWindow):
         )
 
     def _update_selection_ui(self) -> None:
-        navigating = self.ros_node.nav_state == 'navigating'
+        manual = self.drive_mode == 'manual'
         mission_active = self._mission_blocks_manual_send()
-        slow_label = '저속 출발' if self.drive_mode == 'manual' else '출발'
-        if self.pending_goal_node:
+        resume_pending = self.ros_node.resume_pending and not manual
+        if resume_pending:
+            goal = self.ros_node.current_goal or self.last_goal or ''
+            self.depart_button.setText(
+                f'이어서 출발 → {goal}' if goal else '이어서 출발'
+            )
+        elif manual:
+            self.depart_button.setText('수동 운전 중')
+        elif self.pending_goal_node:
             name = self.pending_goal_node.get('name', '')
-            self.depart_button.setText(f'{slow_label} → {name}')
+            self.depart_button.setText(f'출발 → {name}')
         else:
-            self.depart_button.setText(f'{slow_label} (목적지 선택)')
+            self.depart_button.setText('출발 (목적지 선택)')
+        can_drive = (
+            not manual
+            and not self.localization_alarm_active
+            and not self.estop_active
+        )
         self.depart_button.setEnabled(
-            self.pending_goal_node is not None
-            and not mission_active
-            and not self.localization_alarm_active
-            and not self.estop_active
+            can_drive
+            and (
+                resume_pending
+                or (self.pending_goal_node is not None and not mission_active)
+            )
         )
-        self.cancel_button.setEnabled(mission_active)
-        self._set_station_buttons_enabled(
-            not mission_active
-            and not self.localization_alarm_active
-            and not self.estop_active
-        )
+        self.cancel_button.setEnabled(mission_active or self.ros_node.resume_pending)
+        self._set_station_buttons_enabled(can_drive and not mission_active)
 
     def _set_station_buttons_enabled(self, enabled: bool) -> None:
         for i in range(self.quick_layout.count()):
@@ -3129,6 +3515,11 @@ class AmrHmiWindow(QMainWindow):
         if self.estop_active:
             QMessageBox.warning(self, '비상정지', '비상정지를 해제한 후 이동하세요.')
             return
+        if self.drive_mode == 'manual':
+            QMessageBox.information(
+                self, '수동 운전', '자동 운전으로 전환한 후 목적지를 선택하세요.'
+            )
+            return
         if self._mission_blocks_manual_send():
             QMessageBox.information(
                 self,
@@ -3144,10 +3535,16 @@ class AmrHmiWindow(QMainWindow):
         self._log(f'목적지 선택: {node.get("name")}')
 
     def depart_selected_goal(self) -> None:
+        if self.drive_mode == 'manual':
+            return
+        if self.ros_node.resume_pending:
+            self.ros_node.resume_navigation()
+            self._log('수동 운전 후 이어서 출발')
+            return
         if not self.pending_goal_node:
             QMessageBox.information(self, '출발', '먼저 목적지를 선택하세요.')
             return
-        self.send_goal(self.pending_goal_node, slow=self.drive_mode == 'manual')
+        self.send_goal(self.pending_goal_node)
 
     def spawn_at_node(self, node: Dict[str, Any]) -> None:
         name = node.get('name', '')
@@ -3160,14 +3557,33 @@ class AmrHmiWindow(QMainWindow):
         self.yaw_spin.setValue(yaw)
         self._log(f'스테이션 스폰: {name} ({x:.2f}, {y:.2f})')
 
-    def spawn_from_home(self) -> None:
-        name = self.home_spawn_combo.currentText().strip()
-        candidates = self._home_nodes() or self._station_nodes()
-        node = next((n for n in candidates if n.get('name') == name), None)
+    def _spawn_node_from_combo(self, combo: QComboBox) -> Optional[Dict[str, Any]]:
+        name = str(combo.currentData() or '').strip()
+        node = next((n for n in self._spawn_nodes() if n.get('name') == name), None)
         if not node:
-            QMessageBox.information(self, '스폰', '홈을 선택하세요.')
+            QMessageBox.information(self, '스폰', '홈 또는 스테이션을 선택하세요.')
+        return node
+
+    def spawn_from_home(self) -> None:
+        node = self._spawn_node_from_combo(self.home_spawn_combo)
+        if node:
+            self.spawn_at_node(node)
+
+    def _spawn_from_manual_tab(self) -> None:
+        self._stop_jog()
+        node = self._spawn_node_from_combo(self.manual_spawn_combo)
+        if not node:
             return
-        self.spawn_at_node(node)
+        reply = QMessageBox.question(
+            self,
+            '스폰',
+            f'로봇이 {node.get("name")} 위치·방향에 정확히 서 있나요?\n'
+            '이 위치로 초기 위치를 재설정합니다.',
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if reply == QMessageBox.Yes:
+            self.spawn_at_node(node)
 
     def reset_alarm(self) -> None:
         self._ndt_bad_since = None
@@ -3373,6 +3789,11 @@ class AmrHmiWindow(QMainWindow):
         return jump if abs(jump) > self.CLOCK_JUMP_RESTART_SEC else None
 
     def _check_nav_watchdog(self) -> None:
+        # 재시작은 모터 드라이버까지 내리므로 사람이 조종하는 동안에는 하지 않는다.
+        # 시계 점프도 자동 복귀 뒤 다음 점검에서 잡힌다.
+        if self.drive_mode == 'manual':
+            self._watchdog_failures = 0
+            return
         # 인터넷이 잠깐 붙어 NTP 가 시계를 몇 시간씩 점프시키면 Livox 드라이버가
         # 96점 패킷 단위로 쪼개 보내고 FAST-LIO 가 발산한다. TF 는 계속 나와
         # 아래 상태 점검으로는 잡히지 않으므로 스택을 바로 재시작한다.
@@ -4092,6 +4513,11 @@ class AmrHmiWindow(QMainWindow):
         if self.estop_active:
             QMessageBox.warning(self, '비상정지', '비상정지를 해제한 후 이동하세요.')
             return
+        if self.drive_mode == 'manual':
+            QMessageBox.information(
+                self, '수동 운전', '자동 운전으로 전환한 후 이동하세요.'
+            )
+            return
         if self._mission_blocks_manual_send():
             QMessageBox.information(
                 self,
@@ -4681,6 +5107,11 @@ class AmrHmiWindow(QMainWindow):
         }
         if self.estop_active or nav_state == 'estoped':
             self._set_state_label('비상정지', 'estop')
+        elif self.drive_mode == 'manual':
+            self._set_state_label('수동 운전', 'manual')
+        elif self.ros_node.resume_pending:
+            goal = current_goal or self.last_goal or ''
+            self._set_state_label(f'이어서 출발 대기 · {goal}', 'manual')
         elif nav_state == 'navigating' and current_goal:
             self._set_state_label(f'{current_goal} 이동중', 'moving')
         elif nav_state == 'failed':
