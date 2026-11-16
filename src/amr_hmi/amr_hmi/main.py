@@ -46,7 +46,9 @@ from amr_hmi.error_events import (
 )
 
 from PyQt5.QtCore import QObject, QPointF, QProcess, QRectF, Qt, QTimer, pyqtSignal
-from PyQt5.QtGui import QColor, QImage, QPainter, QPen, QPixmap, QPolygonF
+from PyQt5.QtGui import (
+    QColor, QFont, QFontMetrics, QImage, QPainter, QPen, QPixmap, QPolygonF,
+)
 from PyQt5.QtWidgets import (
     QAbstractItemView,
     QAbstractScrollArea,
@@ -68,6 +70,7 @@ from PyQt5.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QStackedWidget,
     QTabWidget,
     QTextEdit,
     QVBoxLayout,
@@ -242,6 +245,11 @@ JOG_SPEEDS = (
     ('중속', 0.20, 0.15),
     ('고속', 0.30, 0.20),
 )
+# 주행 화면은 미션이 끝난 뒤 이 시간 동안 더 유지한다. 재시도(실패→재출발)나
+# 시퀀스 마지막 스텝→다음 호출 사이에 홈 화면이 깜빡이지 않게 한다.
+DRIVE_VIEW_EXIT_SEC = 2.0
+# 출발지는 이 반경 안의 가장 가까운 노드로 표시한다. 없으면 "현재 위치".
+DRIVE_FROM_RADIUS_M = 1.5
 
 
 # ----------------------------------------------------------------------
@@ -611,6 +619,8 @@ class HmiRosNode(Node):
                 'serving': data.get('serving'),
                 'moving_to': data.get('moving_to'),
                 'queue': list(data.get('queue', []) or []),
+                'mission': data.get('mission'),
+                'step': data.get('step') if isinstance(data.get('step'), dict) else None,
             }
         self._notify_nav_update()
 
@@ -873,6 +883,56 @@ class HmiRosNode(Node):
 
         with self._scan_lock:
             self._scan_points_map = points
+
+
+class FitTextLabel(QWidget):
+    """주어진 영역에 들어가는 가장 큰 글자로 한 줄을 그린다.
+
+    전역 스타일시트의 font-size 가 setFont 를 덮어쓰므로 QLabel 대신 직접 그린다.
+    """
+
+    def __init__(self, max_px: int = 96, color: str = '#f8fafc') -> None:
+        super().__init__()
+        self._text = ''
+        self._max_px = max_px
+        self._color = QColor(color)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.setMinimumHeight(40)
+
+    def setText(self, text: str) -> None:
+        if text != self._text:
+            self._text = text
+            self.update()
+
+    def text(self) -> str:
+        return self._text
+
+    def setColor(self, color: str) -> None:
+        target = QColor(color)
+        if target != self._color:
+            self._color = target
+            self.update()
+
+    def paintEvent(self, _event) -> None:
+        if not self._text:
+            return
+        rect = self.rect().adjusted(4, 0, -4, 0)
+        font = QFont(self.font())
+        font.setBold(True)
+        size = min(self._max_px, max(12, rect.height()))
+        while size > 12:
+            font.setPixelSize(size)
+            metrics = QFontMetrics(font)
+            if metrics.horizontalAdvance(self._text) <= rect.width():
+                break
+            size -= 2
+        font.setPixelSize(size)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.TextAntialiasing)
+        painter.setFont(font)
+        painter.setPen(self._color)
+        painter.drawText(rect, Qt.AlignCenter, self._text)
+        painter.end()
 
 
 # ----------------------------------------------------------------------
@@ -1272,6 +1332,13 @@ class AmrHmiWindow(QMainWindow):
         self._jog_timer.timeout.connect(self._on_jog_timer)
         self._station_page = 0
         self.last_goal: Optional[str] = None
+        # 주행 화면: 이동~작업 완료 대기 동안 출발지/목적지/작업 완료만 크게 띄운다.
+        self._drive_active = False
+        self._drive_dismissed = False          # 이번 주행 동안 "메뉴"로 숨김
+        self._drive_inactive_since: Optional[float] = None
+        self._drive_from: Optional[str] = None
+        self._drive_to: Optional[str] = None
+        self._last_arrived_node: Optional[str] = None
         # ---- 시퀀스 편집(호출벨별 경유점 정의) 상태 --------------------
         # 시퀀스 탭은 "실행"이 아니라 호출벨(스테이션)별 경유점 순서를 정의/저장
         # 하는 편집기다. 실제 주행/작업완료는 홈탭(호출벨 흐름)에서 처리한다.
@@ -1388,7 +1455,13 @@ class AmrHmiWindow(QMainWindow):
         self.tabs.addTab(self.alarm_tab, '알람')
         self.manage_tab = self._build_manage_tab()
         self.tabs.addTab(self.manage_tab, '관리')
-        layout.addWidget(self.tabs, stretch=1)
+
+        # 헤더(비상정지)는 그대로 두고 아래 영역만 탭 ↔ 주행 화면으로 바꾼다.
+        self.main_stack = QStackedWidget()
+        self.main_stack.addWidget(self.tabs)
+        self.drive_page = self._build_drive_page()
+        self.main_stack.addWidget(self.drive_page)
+        layout.addWidget(self.main_stack, stretch=1)
 
         self.setCentralWidget(root)
         self._apply_dark_theme()
@@ -1509,6 +1582,13 @@ class AmrHmiWindow(QMainWindow):
         self.nav_reset_btn.clicked.connect(self.reset_nav_failure)
         self.nav_reset_btn.setVisible(False)
         state_row.addWidget(self.nav_reset_btn)
+        # 주행 화면을 "메뉴"로 숨긴 동안에만 보인다.
+        self.drive_return_btn = QPushButton('주행 화면')
+        self.drive_return_btn.setObjectName('PrimaryButton')
+        self.drive_return_btn.setFixedSize(110, 40)
+        self.drive_return_btn.clicked.connect(self._show_drive_view)
+        self.drive_return_btn.setVisible(False)
+        state_row.addWidget(self.drive_return_btn)
         right_layout.addLayout(state_row)
 
         # 호출벨 대기열/서빙 상태 표시
@@ -1586,6 +1666,212 @@ class AmrHmiWindow(QMainWindow):
         layout.addWidget(right, stretch=4)
         self._update_selection_ui()
         return tab
+
+    # ----- 주행 화면 (이동~작업 완료 대기 동안 전체 표시) -------------------
+    def _build_drive_page(self) -> QWidget:
+        page = QWidget()
+        page.setObjectName('DrivePage')
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(4, 2, 4, 2)
+        layout.setSpacing(8)
+
+        route_row = QHBoxLayout()
+        route_row.setSpacing(6)
+
+        def place_card(caption: str, color: str) -> Tuple[QFrame, FitTextLabel]:
+            card = QFrame()
+            card.setObjectName('DriveCard')
+            card_layout = QVBoxLayout(card)
+            card_layout.setContentsMargins(10, 8, 10, 10)
+            card_layout.setSpacing(0)
+            title = QLabel(caption)
+            title.setObjectName('DriveCaption')
+            title.setAlignment(Qt.AlignCenter)
+            card_layout.addWidget(title)
+            name = FitTextLabel(max_px=110, color=color)
+            card_layout.addWidget(name, stretch=1)
+            return card, name
+
+        from_card, self.drive_from_label = place_card('출발지', '#cbd5e1')
+        to_card, self.drive_to_label = place_card('목적지', '#ffffff')
+        to_card.setProperty('target', 'true')
+        arrow = QLabel('➜')
+        arrow.setObjectName('DriveArrow')
+        arrow.setAlignment(Qt.AlignCenter)
+        arrow.setFixedWidth(64)
+        route_row.addWidget(from_card, stretch=1)
+        route_row.addWidget(arrow)
+        route_row.addWidget(to_card, stretch=1)
+        layout.addLayout(route_row, stretch=1)
+
+        self.drive_state_label = QLabel('')
+        self.drive_state_label.setObjectName('DriveState')
+        self.drive_state_label.setAlignment(Qt.AlignCenter)
+        self.drive_state_label.setFixedHeight(48)
+        layout.addWidget(self.drive_state_label)
+
+        bottom = QHBoxLayout()
+        bottom.setSpacing(8)
+        self.drive_complete_button = QPushButton('작업 완료')
+        self.drive_complete_button.setObjectName('DriveCompleteButton')
+        self.drive_complete_button.setFixedHeight(110)
+        self.drive_complete_button.setEnabled(False)
+        self.drive_complete_button.clicked.connect(self.complete_serving)
+        bottom.addWidget(self.drive_complete_button, stretch=1)
+        menu_button = QPushButton('메뉴')
+        menu_button.setObjectName('DriveMenuButton')
+        menu_button.setFixedSize(96, 110)
+        menu_button.setToolTip('홈 화면으로 (이동 취소·지도 확인)')
+        menu_button.clicked.connect(self._dismiss_drive_view)
+        bottom.addWidget(menu_button)
+        layout.addLayout(bottom)
+        return page
+
+    def _show_drive_view(self) -> None:
+        self._drive_dismissed = False
+        self._apply_drive_view()
+
+    def _dismiss_drive_view(self) -> None:
+        self._drive_dismissed = True
+        self.tabs.setCurrentWidget(self.home_tab)
+        self._apply_drive_view()
+
+    def _apply_drive_view(self) -> None:
+        show = self._drive_active and not self._drive_dismissed
+        target = self.drive_page if show else self.tabs
+        if self.main_stack.currentWidget() is not target:
+            if show:
+                self._stop_jog()
+            self.main_stack.setCurrentWidget(target)
+        return_visible = self._drive_active and self._drive_dismissed
+        if self.drive_return_btn.isVisible() != return_visible:
+            self.drive_return_btn.setVisible(return_visible)
+
+    def _drive_target(self, nav_state: str, current_goal: str) -> Tuple[Optional[str], str]:
+        """주행 화면에 띄울 (목적지, 단계). 목적지 None 이면 주행 중이 아니다."""
+        if self.drive_mode == 'manual' or self.ros_node.resume_pending:
+            return None, ''
+        info = self.ros_node.call_info
+        serving = info.get('serving')
+        if serving:
+            return str(serving), 'serving'
+        if nav_state == 'navigating':
+            goal = current_goal or info.get('moving_to') or self.last_goal
+            return (str(goal), 'moving') if goal else (None, '')
+        if nav_state == 'estoped' and self._drive_active:
+            return self._drive_to, 'estop'
+        return None, ''
+
+    def _node_by_name(self, name: Optional[str]) -> Optional[Dict[str, Any]]:
+        if not name:
+            return None
+        for node in self.nodes:
+            if node.get('name') == name:
+                return node
+        return None
+
+    def _drive_from_name(self, destination: str) -> str:
+        pose = self.ros_node.latest_pose
+        if pose is None:
+            return self._last_arrived_node or '-'
+
+        def distance(node: Dict[str, Any]) -> float:
+            try:
+                return math.hypot(float(node['x']) - pose['x'], float(node['y']) - pose['y'])
+            except (KeyError, TypeError, ValueError):
+                return math.inf
+
+        # 직전 도착 노드에 서 있으면 그 이름을 우선한다(가까운 경유점과 혼동 방지).
+        for name in (self._drive_to, self._last_arrived_node):
+            node = self._node_by_name(name)
+            if node is not None and name != destination and distance(node) <= DRIVE_FROM_RADIUS_M:
+                return str(name)
+        near = [
+            n for n in self.nodes
+            if n.get('name') and n.get('name') != destination
+            and distance(n) <= DRIVE_FROM_RADIUS_M
+        ]
+        if near:
+            # 같은 자리에 waypoint 가 겹쳐 있으면 home/station 이름을 보여 준다.
+            nearest = min(
+                near,
+                key=lambda n: (str(n.get('type', '')).lower() == 'waypoint', distance(n)),
+            )
+            return str(nearest['name'])
+        return '현재 위치'
+
+    def _update_drive_view(self, nav_state: str, current_goal: str) -> None:
+        if nav_state == 'arrived' and self.last_goal:
+            self._last_arrived_node = self.last_goal
+        target, phase = self._drive_target(nav_state, current_goal)
+        now = time.monotonic()
+        if target:
+            self._drive_inactive_since = None
+            if not self._drive_active:
+                self._drive_active = True
+                self._drive_dismissed = False
+                self._drive_to = None
+            if target != self._drive_to:
+                self._drive_from = self._drive_from_name(target)
+                self._drive_to = target
+        elif self._drive_active:
+            if self.drive_mode == 'manual' or self.ros_node.resume_pending:
+                self._end_drive_session()
+            else:
+                if self._drive_inactive_since is None:
+                    self._drive_inactive_since = now
+                if now - self._drive_inactive_since >= DRIVE_VIEW_EXIT_SEC:
+                    self._end_drive_session()
+                else:
+                    phase = {'failed': 'failed', 'canceled': 'canceled'}.get(
+                        nav_state, 'arrived'
+                    )
+
+        if self._drive_active:
+            self.drive_from_label.setText(self._drive_from or '-')
+            self.drive_to_label.setText(self._drive_to or '-')
+            text, style = self._drive_state_text(phase)
+            self._set_label_text(self.drive_state_label, text)
+            self._set_button_property(self.drive_state_label, 'state', style)
+        self._apply_drive_view()
+
+    def _end_drive_session(self) -> None:
+        self._drive_active = False
+        self._drive_dismissed = False
+        self._drive_inactive_since = None
+        self._drive_from = None
+        self._drive_to = None
+
+    def _drive_state_text(self, phase: str) -> Tuple[str, str]:
+        if self.estop_active or self.ros_node.physical_estop or phase == 'estop':
+            return '비상정지', 'estop'
+        info = self.ros_node.call_info
+        step = info.get('step') or {}
+        mission = info.get('mission')
+        suffix = ''
+        try:
+            total = int(step.get('total', 0))
+            index = int(step.get('index', -1))
+        except (TypeError, ValueError):
+            total, index = 0, -1
+        if mission and total > 1 and 0 <= index < total:
+            suffix = f'   ·   호출 {mission}  {index + 1}/{total}'
+        elif mission:
+            suffix = f'   ·   호출 {mission}'
+        if phase == 'serving':
+            if self.ros_node.robot_work_required and not self.ros_node.robot_work_done:
+                return '로봇 작업 중 — 끝나면 작업 완료' + suffix, 'manual'
+            return '도착 — 작업 완료를 눌러 주세요' + suffix, 'done'
+        if phase == 'arrived':
+            return '도착', 'done'
+        if phase == 'failed':
+            return '이동 실패', 'estop'
+        if phase == 'canceled':
+            return '이동 취소', ''
+        obstacle = self.ros_node.obstacle_info
+        if obstacle.get('fresh') and obstacle.get('blocked'):
+            return '장애물로 정지 중' + suffix, 'manual'
+        return '이동 중' + suffix, 'moving'
 
     # ----- 수동 탭 (누르는 동안만 움직이는 조그) -------------------------
     def _build_manual_tab(self) -> QWidget:
@@ -3137,6 +3423,76 @@ class AmrHmiWindow(QMainWindow):
                 border: 3px solid #dcfce7;
             }
             QPushButton#CompleteButton:disabled {
+                color: #475569;
+                border: 3px solid #1e293b;
+                background: #0d1426;
+            }
+            QWidget#DrivePage {
+                background: #0b1220;
+            }
+            QFrame#DriveCard {
+                background: #0f1729;
+                border: 2px solid #1f2a44;
+                border-radius: 14px;
+            }
+            QFrame#DriveCard[target="true"] {
+                border: 3px solid #1d4ed8;
+            }
+            QLabel#DriveCaption {
+                background: transparent;
+                color: #94a3b8;
+                font-size: 20px;
+                font-weight: 700;
+                letter-spacing: 2px;
+            }
+            QLabel#DriveArrow {
+                color: #60a5fa;
+                font-size: 44px;
+                font-weight: 800;
+            }
+            QLabel#DriveState {
+                background: #0f1729;
+                border: 2px solid #1f2a44;
+                border-radius: 10px;
+                color: #cbd5e1;
+                font-size: 22px;
+                font-weight: 700;
+            }
+            QLabel#DriveState[state="moving"] {
+                border: 2px solid #1d4ed8;
+                color: #93c5fd;
+            }
+            QLabel#DriveState[state="done"] {
+                border: 2px solid #16a34a;
+                color: #86efac;
+            }
+            QLabel#DriveState[state="manual"] {
+                border: 2px solid #f59e0b;
+                color: #fcd34d;
+            }
+            QLabel#DriveState[state="estop"] {
+                background: #450a0a;
+                border: 2px solid #ef4444;
+                color: #fecaca;
+            }
+            QPushButton#DriveMenuButton {
+                font-size: 20px;
+                border-radius: 14px;
+            }
+            QPushButton#DriveCompleteButton {
+                background: #15803d;
+                border: 3px solid #22c55e;
+                border-radius: 14px;
+                color: #ffffff;
+                font-size: 34px;
+                font-weight: 800;
+                letter-spacing: 2px;
+            }
+            QPushButton#DriveCompleteButton:pressed {
+                background: #4ade80;
+                border: 3px solid #dcfce7;
+            }
+            QPushButton#DriveCompleteButton:disabled {
                 color: #475569;
                 border: 3px solid #1e293b;
                 background: #0d1426;
@@ -5133,6 +5489,7 @@ class AmrHmiWindow(QMainWindow):
         self._update_quick_buttons_active()
         self._update_selection_ui()
         self._update_call_queue_ui()
+        self._update_drive_view(nav_state, current_goal)
 
     def _update_call_queue_ui(self) -> None:
         info = self.ros_node.call_info
@@ -5153,11 +5510,13 @@ class AmrHmiWindow(QMainWindow):
         work_required = self.ros_node.robot_work_required
         work_done = self.ros_node.robot_work_done
         can_complete = serving is not None and (not work_required or work_done)
-        self.complete_button.setEnabled(can_complete)
-        if serving and work_required and not work_done:
-            self.complete_button.setToolTip('다관절 로봇 작업 완료 후 사용 가능')
-        else:
-            self.complete_button.setToolTip('')
+        tip = (
+            '다관절 로봇 작업 완료 후 사용 가능'
+            if serving and work_required and not work_done else ''
+        )
+        for button in (self.complete_button, self.drive_complete_button):
+            button.setEnabled(can_complete)
+            button.setToolTip(tip)
 
     def _record_error(
         self,
