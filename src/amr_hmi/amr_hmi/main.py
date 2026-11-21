@@ -124,6 +124,17 @@ def pcd_to_2dmap_script() -> Path:
     return workspace_dir() / 'src' / 'hero' / 'scripts' / 'pcd_to_2dmap.py'
 
 
+def robot_display_name() -> str:
+    """호기 이름(예: AMR#1). 로봇마다 다르므로 git 이 아닌 ~/.hero/robot_name 에 둔다."""
+    env_name = os.environ.get('HERO_ROBOT_NAME', '').strip()
+    if env_name:
+        return env_name
+    try:
+        return (Path.home() / '.hero' / 'robot_name').read_text(encoding='utf-8').strip().splitlines()[0]
+    except (OSError, IndexError):
+        return ''
+
+
 def default_graph_path() -> Path:
     env_path = os.environ.get('HERO_LOCAL_GRAPH')
     if env_path:
@@ -895,6 +906,9 @@ class MapWidget(QWidget):
         self.route_points: List[Tuple[float, float]] = []
         self.selected_node: Optional[Dict[str, Any]] = None
         self.last_goal_name: Optional[str] = None
+        self.robot_name = robot_display_name()
+        self.layout_image: Optional[QImage] = None
+        self.layout_world: Optional[Tuple[float, float, float, float]] = None
         self._scaled_map = QPixmap()
         self._scaled_map_key: Optional[Tuple[int, int]] = None
         # 확대/축소 + 패닝 상태
@@ -903,6 +917,12 @@ class MapWidget(QWidget):
         self.max_zoom = 6.0
         self.pan = QPointF(0.0, 0.0)
         self._drag_last: Optional[QPointF] = None
+        self._press_pos: Optional[QPointF] = None
+        # 탭한 노드 정보 표시 (주행/선택과 무관한 표시 전용)
+        self.info_node: Optional[Dict[str, Any]] = None
+        self._info_timer = QTimer(self)
+        self._info_timer.setSingleShot(True)
+        self._info_timer.timeout.connect(self._clear_info_node)
         self._load_map()
 
     def _load_map(self) -> None:
@@ -916,11 +936,44 @@ class MapWidget(QWidget):
             if raw.isNull():
                 self.map_image = QImage()
                 return
-            self.map_image = self._build_dark_map(raw)
+            self._load_layout()
+            self.map_image = self._build_dark_map(raw, hide_occupied=self.layout_image is not None)
             self.origin = tuple(meta.get('origin', [0.0, 0.0, 0.0]))
             self.resolution = float(meta.get('resolution', 0.05))
         except Exception:
             self.map_image = QImage()
+
+    def _load_layout(self) -> None:
+        """맵 폴더의 layout.yaml(공장 레이아웃 도면)을 지도 배경으로 읽는다."""
+        self.layout_image: Optional[QImage] = None
+        self.layout_world: Optional[Tuple[float, float, float, float]] = None
+        if os.environ.get('HERO_HMI_LAYOUT', 'true').lower() in ('0', 'false', 'no', 'off'):
+            return
+        layout_yaml = self.map_yaml_path.parent / 'layout.yaml'
+        if not layout_yaml.is_file():
+            return
+        try:
+            import yaml
+
+            meta = yaml.safe_load(layout_yaml.read_text())
+            gray = QImage(str(layout_yaml.parent / meta['image']))
+            if gray.isNull():
+                return
+            gray = gray.convertToFormat(QImage.Format_Grayscale8)
+            ptr = gray.constBits()
+            ptr.setsize(gray.bytesPerLine() * gray.height())
+            # 회색 진하기를 그대로 투명도로 쓰는 색상표 (선 색 #94a3b8)
+            image = QImage(bytes(ptr), gray.width(), gray.height(), gray.bytesPerLine(),
+                           QImage.Format_Indexed8).copy()
+            image.setColorTable([(i << 24) | 0x94A3B8 for i in range(256)])
+            res = float(meta['resolution'])
+            ox, oy = float(meta['origin'][0]), float(meta['origin'][1])
+            self.layout_image = image
+            self.layout_world = (ox, oy + image.height() * res,
+                                 image.width() * res, image.height() * res)
+        except Exception:
+            self.layout_image = None
+            self.layout_world = None
 
     def reload_map(self, map_yaml_path: Optional[Path] = None) -> None:
         if map_yaml_path is not None:
@@ -931,7 +984,7 @@ class MapWidget(QWidget):
         self.update()
 
     @staticmethod
-    def _build_dark_map(source: QImage) -> QImage:
+    def _build_dark_map(source: QImage, hide_occupied: bool = False) -> QImage:
         gray = source.convertToFormat(QImage.Format_Grayscale8)
         width = gray.width()
         height = gray.height()
@@ -945,7 +998,7 @@ class MapWidget(QWidget):
 
         free_color = (0x1e, 0x29, 0x3b)
         unknown_color = (0x0b, 0x12, 0x20)
-        occupied_color = (0xe2, 0xe8, 0xf0)
+        occupied_color = unknown_color if hide_occupied else (0xe2, 0xe8, 0xf0)
 
         rgb = np.empty((height, width, 3), dtype=np.uint8)
         rgb[:] = unknown_color
@@ -1045,6 +1098,7 @@ class MapWidget(QWidget):
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.LeftButton:
             self._drag_last = QPointF(event.pos())
+            self._press_pos = QPointF(event.pos())
             event.accept()
 
     def mouseMoveEvent(self, event) -> None:
@@ -1059,10 +1113,42 @@ class MapWidget(QWidget):
 
     def mouseReleaseEvent(self, event) -> None:
         self._drag_last = None
+        press, self._press_pos = self._press_pos, None
+        if press is None or event.button() != Qt.LeftButton:
+            return
+        moved = QPointF(event.pos()) - press
+        if abs(moved.x()) + abs(moved.y()) > 12:
+            return
+        node = self._node_at(QPointF(event.pos()))
+        if node is None or (self.info_node is not None and node.get('id') == self.info_node.get('id')):
+            self._clear_info_node()
+            return
+        self.info_node = node
+        self._info_timer.start(8000)
+        self.update()
+
+    def _node_at(self, pos: QPointF, radius: float = 22.0) -> Optional[Dict[str, Any]]:
+        draw_rect = self._zoomed_draw_rect(self._view_rect())
+        best, best_d = None, radius
+        for node in self.nodes:
+            p = self.world_to_pixel(node.get('x', 0.0), node.get('y', 0.0), draw_rect)
+            d = math.hypot(p.x() - pos.x(), p.y() - pos.y())
+            if d <= best_d:
+                best, best_d = node, d
+        return best
+
+    def _clear_info_node(self) -> None:
+        self._info_timer.stop()
+        if self.info_node is not None:
+            self.info_node = None
+            self.update()
 
     def set_graph(self, nodes, edges) -> None:
         self.nodes = nodes
         self.edges = edges
+        if self.info_node is not None:
+            self.info_node = next(
+                (n for n in nodes if n.get('id') == self.info_node.get('id')), None)
         self.update()
 
     def set_pose(self, pose) -> None:
@@ -1100,7 +1186,14 @@ class MapWidget(QWidget):
         if not self.map_image.isNull():
             painter = QPainter(self._scaled_map)
             painter.setRenderHint(QPainter.SmoothPixmapTransform, False)
-            painter.drawImage(QRectF(0, 0, draw_rect.width(), draw_rect.height()), self.map_image)
+            target = QRectF(0, 0, draw_rect.width(), draw_rect.height())
+            painter.drawImage(target, self.map_image)
+            if self.layout_image is not None and self.layout_world is not None:
+                left, top, w, h = self.layout_world
+                tl = self.world_to_pixel(left, top, target)
+                br = self.world_to_pixel(left + w, top - h, target)
+                painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+                painter.drawImage(QRectF(tl, br), self.layout_image)
             painter.end()
 
     def resizeEvent(self, event) -> None:
@@ -1225,7 +1318,78 @@ class MapWidget(QWidget):
             yaw = self.pose.get('yaw', 0.0)
             arrow = QPointF(math.cos(yaw) * 22.0, -math.sin(yaw) * 22.0)
             painter.drawLine(p, p + arrow)
+            if self.robot_name:
+                self._draw_robot_tag(painter, p, arrow, rect)
+        if self.info_node is not None:
+            self._draw_node_info(painter, draw_rect, rect)
         painter.end()
+
+    def _draw_node_info(self, painter: QPainter, draw_rect: QRectF, clip: QRectF) -> None:
+        node = self.info_node
+        p = self.world_to_pixel(node.get('x', 0.0), node.get('y', 0.0), draw_rect)
+        painter.setBrush(Qt.NoBrush)
+        painter.setPen(QPen(QColor('#93c5fd'), 3))
+        painter.drawEllipse(p, 14, 14)
+
+        kind = {'home': '홈', 'station': '스테이션', 'waypoint': '경유점', 'charger': '충전',
+                'pickup': '픽업', 'drop': '드롭'}.get(
+            str(node.get('type', '')), str(node.get('type', '')))
+        title = str(node.get('name', '')) or '(이름 없음)'
+        detail = f"ID {node.get('id', '-')}" + (f' · {kind}' if kind else '')
+        font = painter.font()
+        font.setPixelSize(16)
+        font.setBold(True)
+        painter.setFont(font)
+        title_w = painter.fontMetrics().horizontalAdvance(title)
+        title_h = painter.fontMetrics().height()
+        font.setPixelSize(13)
+        font.setBold(False)
+        painter.setFont(font)
+        detail_w = painter.fontMetrics().horizontalAdvance(detail)
+        detail_h = painter.fontMetrics().height()
+
+        w = max(title_w, detail_w) + 24
+        h = title_h + detail_h + 14
+        box = QRectF(p.x() + 20, p.y() - h - 12, w, h)
+        if box.right() > clip.right() - 4:
+            box.moveRight(p.x() - 20)
+        if box.top() < clip.top() + 4:
+            box.moveTop(p.y() + 12)
+        box.moveLeft(min(max(box.left(), clip.left() + 4), clip.right() - w - 4))
+        box.moveTop(min(max(box.top(), clip.top() + 4), clip.bottom() - h - 4))
+
+        painter.setPen(QPen(QColor('#3b82f6'), 1.5))
+        painter.setBrush(QColor(15, 23, 41, 240))
+        painter.drawRoundedRect(box, 8, 8)
+        painter.setPen(QColor('#94a3b8'))
+        painter.drawText(QRectF(box.left() + 12, box.top() + 7 + title_h, w - 24, detail_h),
+                         Qt.AlignLeft | Qt.AlignVCenter, detail)
+        font.setPixelSize(16)
+        font.setBold(True)
+        painter.setFont(font)
+        painter.setPen(QColor('#dbeafe'))
+        painter.drawText(QRectF(box.left() + 12, box.top() + 5, w - 24, title_h),
+                         Qt.AlignLeft | Qt.AlignVCenter, title)
+
+    def _draw_robot_tag(self, painter: QPainter, p: QPointF, arrow: QPointF, clip: QRectF) -> None:
+        """로봇 표시 옆 호기 이름표. 진행 방향 화살표와 겹치지 않는 쪽에 둔다."""
+        font = painter.font()
+        font.setPixelSize(13)
+        font.setBold(True)
+        painter.setFont(font)
+        fm = painter.fontMetrics()
+        w = fm.horizontalAdvance(self.robot_name) + 14
+        h = fm.height() + 6
+        dx = -w - 14 if arrow.x() > 0 else 14
+        dy = 10 if arrow.y() < 0 else -h - 10
+        box = QRectF(p.x() + dx, p.y() + dy, w, h)
+        box.moveLeft(min(max(box.left(), clip.left() + 2), clip.right() - w - 2))
+        box.moveTop(min(max(box.top(), clip.top() + 2), clip.bottom() - h - 2))
+        painter.setPen(QPen(QColor('#3b82f6'), 1.5))
+        painter.setBrush(QColor(15, 23, 41, 230))
+        painter.drawRoundedRect(box, 6, 6)
+        painter.setPen(QColor('#dbeafe'))
+        painter.drawText(box, Qt.AlignCenter, self.robot_name)
 
 
 # ----------------------------------------------------------------------
@@ -1400,6 +1564,13 @@ class AmrHmiWindow(QMainWindow):
         title = QLabel('AMR HMI')
         title.setObjectName('HeaderTitle')
         header.addWidget(title)
+        name = robot_display_name()
+        if name:
+            self.robot_badge = QLabel(name)
+            self.robot_badge.setObjectName('RobotBadge')
+            self.robot_badge.setAlignment(Qt.AlignCenter)
+            self.robot_badge.setFixedHeight(36)
+            header.addWidget(self.robot_badge)
         header.addStretch(1)
 
         self.pill_loc = QLabel('위치인식 확인중')
@@ -2788,6 +2959,16 @@ class AmrHmiWindow(QMainWindow):
             QLabel#HintLabel {
                 color: #94a3b8;
                 font-size: 13px;
+            }
+            QLabel#RobotBadge {
+                background: #0f1729;
+                border: 1px solid #3b82f6;
+                border-radius: 8px;
+                color: #dbeafe;
+                font-size: 18px;
+                font-weight: 700;
+                padding: 0px 12px;
+                letter-spacing: 0.5px;
             }
             QLabel#BellIdLabel {
                 background: #0f1729;

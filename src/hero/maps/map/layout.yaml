@@ -1,0 +1,8 @@
+image: layout.png
+resolution: 0.025
+origin:
+- -15.4335
+- -74.7544
+- 0.0
+source: 3층 레이아웃2_REV-Model.pdf
+note: 선 진하기(0~255) 이미지. 0=배경. HMI 지도 배경으로 사용.
