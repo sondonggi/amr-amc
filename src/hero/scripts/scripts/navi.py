@@ -85,6 +85,8 @@ WAYPOINT_ON_ROUTE_M = 0.25
 MAX_OFF_EDGE_M = 0.6
 PATH_RESOLUTION_M = 0.10
 FOLLOW_RETRY_DELAY_SEC = 2.0
+# 이동 취소 직후 이 시간 안에 도착한 목적지는 취소 전에 보낸 명령으로 보고 버린다.
+CANCEL_GOAL_GUARD_SEC = 0.5
 # 장애물·위치정지 없이 FollowPath 가 보내자마자(QUICK_ABORT_SEC 안) 연속
 # abort 되면 controller_server 가 /tf 를 못 받는 상태로 본다(DDS 구독 멈춤:
 # "Transform data too old"). 프로세스를 재시작하면 launch respawn 과
@@ -325,7 +327,11 @@ class LocalNavBridge(Node):
         self._goal_lock = threading.Lock()
         self._current_goal_handle = None
         self._nav_thread: Optional[threading.Thread] = None
-        self._cancel_requested = False
+        # 주행(스레드)마다 취소 이벤트를 따로 둔다. 새 목적지가 와도 이전 주행의
+        # 취소 상태는 그대로 남아, 늦게 깨어난 이전 스레드가 경로를 이어가지 않는다.
+        self._run_cancel = threading.Event()
+        self._run_local = threading.local()
+        self._last_cancel_time = 0.0
         self._active_goal_name = ""
         self._obstacle_blocked = False
         self._obstacle_blocked_time = 0.0
@@ -390,6 +396,11 @@ class LocalNavBridge(Node):
     # Status
     # ------------------------------------------------------------------
     def _set_state(self, state: str, message: str = "") -> None:
+        run_cancel = getattr(self._run_local, "cancel", None)
+        if run_cancel is not None and run_cancel.is_set():
+            # 취소된 주행 스레드가 뒤늦게 내는 상태(failed/arrived 등)는 버린다.
+            self.get_logger().info(f"stale state from canceled route dropped: {state}")
+            return
         self._nav_state = state
         self._nav_message = message
         state_msg = String()
@@ -1397,12 +1408,33 @@ class LocalNavBridge(Node):
         pose.pose.orientation = tf.transform.rotation
         return pose
 
+    @property
+    def _cancel_requested(self) -> bool:
+        event = getattr(self._run_local, "cancel", None) or self._run_cancel
+        return event.is_set()
+
+    @_cancel_requested.setter
+    def _cancel_requested(self, value: bool) -> None:
+        if value:
+            self._run_cancel.set()
+        elif self._run_cancel.is_set():
+            self._run_cancel = threading.Event()
+
+    def _is_current_run(self) -> bool:
+        event = getattr(self._run_local, "cancel", None)
+        return event is None or event is self._run_cancel
+
     def _cancel_current_goal(
         self, wait_for_result: bool = False, timeout_sec: float = 1.0
     ) -> bool:
         with self._goal_lock:
             handle = self._current_goal_handle
             self._current_goal_handle = None
+        return self._cancel_goal_handle(handle, wait_for_result, timeout_sec)
+
+    def _cancel_goal_handle(
+        self, handle, wait_for_result: bool = False, timeout_sec: float = 1.0
+    ) -> bool:
         if handle is None:
             return True
         try:
@@ -1587,7 +1619,9 @@ class LocalNavBridge(Node):
 
     def _on_cancel(self, _msg: Empty) -> None:
         was_active = self._nav_state in ("navigating", "arrived")
+        self._last_cancel_time = time.monotonic()
         self._stop_navigation_thread()
+        self._publish_zero_cmd_vel()
         self._set_resume_pending(False)
         self._publish_robot_work_flags(required=False, done=True)
         self._active_goal_name = ""
@@ -1628,6 +1662,18 @@ class LocalNavBridge(Node):
 
         name, slow_mode = self._parse_goal_name(raw)
         if not name:
+            return
+
+        # 취소와 목적지는 다른 토픽이라 순서가 뒤바뀔 수 있다. 취소 직후에 들어온
+        # 목적지는 취소 전에 보낸 명령(예: call_manager 다음 스텝)으로 보고 버린다.
+        since_cancel = time.monotonic() - self._last_cancel_time
+        if since_cancel < CANCEL_GOAL_GUARD_SEC:
+            self.get_logger().warn(
+                f"ignoring goal '{name}' {since_cancel:.2f}s after cancel "
+                "(sent before cancel)"
+            )
+            self._set_state("canceled", f"ignored goal '{name}' right after cancel")
+            self._set_state("idle", "ready")
             return
 
         if not self._localization_ready:
@@ -1680,11 +1726,15 @@ class LocalNavBridge(Node):
             return
 
         self._nav_thread = threading.Thread(
-            target=self._run_route,
-            args=(name, waypoints, slow_mode),
+            target=self._run_route_thread,
+            args=(self._run_cancel, name, waypoints, slow_mode),
             daemon=True,
         )
         self._nav_thread.start()
+
+    def _run_route_thread(self, cancel_event: threading.Event, *args) -> None:
+        self._run_local.cancel = cancel_event
+        self._run_route(*args)
 
     # ------------------------------------------------------------------
     # Navigation
@@ -1996,6 +2046,11 @@ class LocalNavBridge(Node):
                         return
                     deadline += time.monotonic() - wait_started
 
+            # 취소된(또는 새 목적지로 대체된) 주행이 뒤늦게 arrived 를 내면
+            # call_manager 가 새 미션의 도착으로 착각한다.
+            if self._cancel_requested or not self._is_current_run():
+                return
+
             node = self.graph.nodes_by_name.get(destination_name)
             if node is not None:
                 # 타이머 주기 사이에 최종 도착한 경우에도 목적지 마커를 빠짐없이 적용.
@@ -2019,16 +2074,19 @@ class LocalNavBridge(Node):
                 self._publish_robot_work_flags(required=True, done=True)
 
         except Exception as exc:
-            self._active_goal_name = ""
-            self._set_state("failed", f"navigation error: {exc}")
             self.get_logger().error(f"route failed: {exc}")
+            if self._is_current_run():
+                self._active_goal_name = ""
+                self._set_state("failed", f"navigation error: {exc}")
         finally:
-            self._active_route_nodes = []
-            self._active_slow_mode = False
-            self._publish_speed_limit_value(0.0)
-            self._publish_route_path(None)
-            with self._goal_lock:
-                self._current_goal_handle = None
+            # 새 주행이 이미 시작됐으면 그 주행의 경로·Nav2 핸들을 지우지 않는다.
+            if self._is_current_run():
+                self._active_route_nodes = []
+                self._active_slow_mode = False
+                self._publish_speed_limit_value(0.0)
+                self._publish_route_path(None)
+                with self._goal_lock:
+                    self._current_goal_handle = None
 
     # ------------------------------------------------------------------
     # Robot arm work (다관절 로봇 연동)
@@ -2102,6 +2160,11 @@ class LocalNavBridge(Node):
             self._set_state("failed", f"Nav2 rejected path '{destination_name}'")
             return None
 
+        # 수락을 기다리는 동안 취소되면 _on_cancel 은 끌 핸들이 없었다. 이 goal 을
+        # 직접 끄지 않으면 Nav2 가 구간 끝까지 계속 주행한다.
+        if self._cancel_requested or not self._is_current_run():
+            self._stop_canceled_goal(handle)
+            return None
         with self._goal_lock:
             self._current_goal_handle = handle
 
@@ -2121,6 +2184,7 @@ class LocalNavBridge(Node):
                     )
                 return None
             if self._cancel_requested:
+                self._stop_canceled_goal(handle)
                 return None
             # 전방 장애물 차단 중이면 FollowPath 를 즉시 취소해, 게이트가
             # 잠깐 열리는 순간 돌진하지 않게 한다.
@@ -2170,6 +2234,15 @@ class LocalNavBridge(Node):
             return None
 
         return result.status
+
+    def _stop_canceled_goal(self, handle) -> None:
+        with self._goal_lock:
+            if self._current_goal_handle is handle:
+                self._current_goal_handle = None
+        self._cancel_goal_handle(handle, wait_for_result=True)
+        if self._is_current_run():
+            self._publish_zero_cmd_vel()
+        self.get_logger().info("route canceled: Nav2 FollowPath goal stopped")
 
     def _restart_controller_server(self, destination_name: str) -> bool:
         """멈춘 controller_server 를 재시작하고 다시 active 가 될 때까지 기다린다."""

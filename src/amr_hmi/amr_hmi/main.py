@@ -279,6 +279,8 @@ class HmiRosNode(Node):
         self.cancel_pub = self.create_publisher(Empty, 'navigation_cancel', 10)
         self.reset_pub = self.create_publisher(Empty, 'navigation_reset', 10)
         self.call_cancel_pub = self.create_publisher(String, 'call_cancel', 10)
+        self.call_dispatch_pub = self.create_publisher(String, 'call_dispatch', 10)
+        self.call_auto_dispatch_pub = self.create_publisher(Bool, 'call_auto_dispatch', 10)
         self.initial_pose_pub = self.create_publisher(
             PoseWithCovarianceStamped, 'initialpose', 10
         )
@@ -632,6 +634,8 @@ class HmiRosNode(Node):
                 'queue': list(data.get('queue', []) or []),
                 'mission': data.get('mission'),
                 'step': data.get('step') if isinstance(data.get('step'), dict) else None,
+                'auto_dispatch': bool(data.get('auto_dispatch', True)),
+                'can_dispatch': bool(data.get('can_dispatch', False)),
             }
         self._notify_nav_update()
 
@@ -810,6 +814,20 @@ class HmiRosNode(Node):
         self.call_cancel_pub.publish(cancel)
         self.cancel_pub.publish(Empty())
         self.get_logger().info('HMI cancel all missions published')
+
+    def cancel_call(self, station: str) -> None:
+        cancel = String()
+        cancel.data = station
+        self.call_cancel_pub.publish(cancel)
+        self.get_logger().info(f'HMI call cancel published: {station}')
+
+    def dispatch_call(self, station: str) -> None:
+        self.call_dispatch_pub.publish(String(data=station))
+        self.get_logger().info(f'HMI call dispatch published: {station}')
+
+    def set_auto_dispatch(self, enabled: bool) -> None:
+        self.call_auto_dispatch_pub.publish(Bool(data=enabled))
+        self.get_logger().info(f'HMI auto dispatch: {"ON" if enabled else "OFF"}')
 
     def publish_initial_pose(self, x: float, y: float, yaw: float) -> None:
         msg = PoseWithCovarianceStamped()
@@ -1619,6 +1637,8 @@ class AmrHmiWindow(QMainWindow):
         self.tabs.addTab(self.alarm_tab, '알람')
         self.manage_tab = self._build_manage_tab()
         self.tabs.addTab(self.manage_tab, '관리')
+        self.mission_tab = self._build_mission_tab()
+        self.tabs.addTab(self.mission_tab, '미션')
 
         # 헤더(비상정지)는 그대로 두고 아래 영역만 탭 ↔ 주행 화면으로 바꾼다.
         self.main_stack = QStackedWidget()
@@ -1837,6 +1857,233 @@ class AmrHmiWindow(QMainWindow):
         layout.addWidget(right, stretch=4)
         self._update_selection_ui()
         return tab
+
+    # ----- 미션 탭 (호출 순서 리스트 · 다음 미션 출발 선택 · 삭제) ----------
+    def _build_mission_tab(self) -> QWidget:
+        tab = QWidget()
+        tab.setObjectName('TabPage')
+        layout = QHBoxLayout(tab)
+        layout.setContentsMargins(6, 6, 6, 6)
+        layout.setSpacing(8)
+
+        list_card = self._card()
+        v = QVBoxLayout(list_card)
+        v.setContentsMargins(8, 8, 8, 8)
+        v.setSpacing(6)
+        title_row = QHBoxLayout()
+        title = QLabel('미션 리스트 (호출 들어온 순서)')
+        title.setObjectName('SectionTitle')
+        self.mission_count_label = QLabel('대기 0')
+        self.mission_count_label.setObjectName('HintLabel')
+        self.mission_count_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        title_row.addWidget(title)
+        title_row.addStretch(1)
+        title_row.addWidget(self.mission_count_label)
+        v.addLayout(title_row)
+
+        self.mission_list = self._configure_scroll_list(QListWidget())
+        self.mission_list.setObjectName('MissionList')
+        self.mission_list.setUniformItemSizes(False)
+        self.mission_list.setWordWrap(True)
+        self.mission_list.itemSelectionChanged.connect(self._update_mission_buttons)
+        v.addWidget(self.mission_list, stretch=1)
+
+        self.mission_empty_label = QLabel('들어온 호출 없음')
+        self.mission_empty_label.setObjectName('HintLabel')
+        self.mission_empty_label.setAlignment(Qt.AlignCenter)
+        v.addWidget(self.mission_empty_label)
+        layout.addWidget(list_card, stretch=5)
+
+        side = self._card()
+        side.setFixedWidth(280)
+        s = QVBoxLayout(side)
+        s.setContentsMargins(8, 8, 8, 8)
+        s.setSpacing(8)
+        s.addWidget(self._title('다음 미션 출발 방식'))
+        mode_row = QHBoxLayout()
+        mode_row.setSpacing(6)
+        self.dispatch_auto_btn = QPushButton('자동 출발')
+        self.dispatch_manual_btn = QPushButton('직접 선택')
+        for btn, auto in ((self.dispatch_auto_btn, True), (self.dispatch_manual_btn, False)):
+            btn.setObjectName('ModeChoiceButton')
+            btn.setCheckable(True)
+            btn.setFixedHeight(44)
+            btn.clicked.connect(lambda _checked, a=auto: self._set_auto_dispatch(a))
+            mode_row.addWidget(btn)
+        s.addLayout(mode_row)
+        self.dispatch_mode_hint = QLabel('')
+        self.dispatch_mode_hint.setObjectName('HintLabel')
+        self.dispatch_mode_hint.setWordWrap(True)
+        s.addWidget(self.dispatch_mode_hint)
+
+        self.mission_depart_btn = QPushButton('선택 미션 출발')
+        self.mission_depart_btn.setObjectName('MissionDepartButton')
+        self.mission_depart_btn.setFixedHeight(64)
+        self.mission_depart_btn.clicked.connect(self._depart_selected_mission)
+        s.addWidget(self.mission_depart_btn)
+        self.mission_depart_hint = QLabel('')
+        self.mission_depart_hint.setObjectName('HintLabel')
+        self.mission_depart_hint.setAlignment(Qt.AlignCenter)
+        self.mission_depart_hint.setWordWrap(True)
+        s.addWidget(self.mission_depart_hint)
+        s.addStretch(1)
+
+        self.mission_delete_btn = QPushButton('선택 삭제')
+        self.mission_delete_btn.setObjectName('MissionButton')
+        self.mission_delete_btn.setFixedHeight(48)
+        self.mission_delete_btn.clicked.connect(self._delete_selected_mission)
+        s.addWidget(self.mission_delete_btn)
+
+        self.mission_clear_btn = QPushButton('대기 전체 삭제')
+        self.mission_clear_btn.setObjectName('MissionButton')
+        self.mission_clear_btn.setFixedHeight(48)
+        self.mission_clear_btn.clicked.connect(self._clear_waiting_missions)
+        s.addWidget(self.mission_clear_btn)
+        layout.addWidget(side)
+
+        self._mission_rows: List[Tuple[str, str, str]] = []
+        self._mission_info: Dict[str, Any] = {}
+        self._update_mission_buttons()
+        return tab
+
+    def _mission_rows_from(self, info: Dict[str, Any]) -> List[Tuple[str, str, str]]:
+        """(kind, station, 표시문) 목록. 진행 중 미션이 맨 위, 이후 들어온 순서."""
+        rows: List[Tuple[str, str, str]] = []
+        mission = info.get('mission')
+        if mission:
+            step = info.get('step') or {}
+            try:
+                index, total = int(step.get('index', -1)), int(step.get('total', 0))
+            except (TypeError, ValueError):
+                index, total = -1, 0
+            where = info.get('serving') or info.get('moving_to') or ''
+            progress = f'  {index + 1}/{total}' if total > 1 and 0 <= index < total else ''
+            detail = f'\n   {"작업중" if info.get("serving") else "이동"} · {where}' if where else ''
+            rows.append(('active', str(mission), f'▶ {mission}{progress}{detail}'))
+        for order, station in enumerate(info.get('queue', []) or [], start=1):
+            rows.append(('waiting', str(station), f'{order}. {station}'))
+        return rows
+
+    def _update_mission_list(self, info: Dict[str, Any]) -> None:
+        self._mission_info = info
+        rows = self._mission_rows_from(info)
+        waiting = sum(1 for kind, _, _ in rows if kind == 'waiting')
+        tab_text = f'미션 {len(rows)}' if rows else '미션'
+        index = self.tabs.indexOf(self.mission_tab)
+        if self.tabs.tabText(index) != tab_text:
+            self.tabs.setTabText(index, tab_text)
+        if rows == self._mission_rows:
+            self._update_mission_buttons()
+            return
+        selected = self._selected_mission()
+        self._mission_rows = rows
+        self.mission_list.blockSignals(True)
+        self.mission_list.clear()
+        for kind, station, text in rows:
+            item = QListWidgetItem(text)
+            item.setData(Qt.UserRole, (kind, station))
+            if kind == 'active':
+                item.setForeground(QColor('#86efac'))
+                font = item.font()
+                font.setBold(True)
+                item.setFont(font)
+            self.mission_list.addItem(item)
+            if selected == (kind, station):
+                item.setSelected(True)
+        self.mission_list.blockSignals(False)
+        self.mission_count_label.setText(
+            f'진행 1 · 대기 {waiting}' if rows and rows[0][0] == 'active' else f'대기 {waiting}'
+        )
+        self.mission_empty_label.setVisible(not rows)
+        self._update_mission_buttons()
+
+    def _selected_mission(self) -> Optional[Tuple[str, str]]:
+        items = self.mission_list.selectedItems()
+        return tuple(items[0].data(Qt.UserRole)) if items else None
+
+    def _depart_target(self) -> Optional[str]:
+        """출발시킬 대기 미션. 대기 항목을 골랐으면 그것, 아니면 맨 앞."""
+        selected = self._selected_mission()
+        if selected and selected[0] == 'waiting':
+            return selected[1]
+        waiting = [station for kind, station, _ in self._mission_rows if kind == 'waiting']
+        return waiting[0] if waiting else None
+
+    def _update_mission_buttons(self) -> None:
+        info = self._mission_info
+        auto = bool(info.get('auto_dispatch', True))
+        self.dispatch_auto_btn.setChecked(auto)
+        self.dispatch_manual_btn.setChecked(not auto)
+        self.dispatch_mode_hint.setText(
+            '미션이 끝나면 대기 1번 미션으로 바로 출발합니다.' if auto else
+            '미션이 끝나면 마지막 지점에서 기다립니다.\n리스트에서 고른 뒤 출발을 누르세요.'
+        )
+
+        target = self._depart_target()
+        can_depart = bool(info.get('can_dispatch')) and target is not None
+        self.mission_depart_btn.setEnabled(can_depart)
+        self.mission_depart_btn.setText(f'{target} 출발' if can_depart else '선택 미션 출발')
+        if can_depart:
+            hint = '다른 미션은 리스트에서 눌러 고르세요.'
+        elif info.get('mission'):
+            hint = '진행 중인 미션이 끝나면 출발할 수 있습니다.'
+        elif target is None:
+            hint = '출발할 대기 미션이 없습니다.'
+        else:
+            hint = '지금은 출발할 수 없습니다. (비상정지·실패·수동 이동 확인)'
+        self._set_label_text(self.mission_depart_hint, hint)
+
+        self.mission_delete_btn.setEnabled(self._selected_mission() is not None)
+        self.mission_clear_btn.setEnabled(
+            any(kind == 'waiting' for kind, _, _ in self._mission_rows)
+        )
+
+    def _set_auto_dispatch(self, enabled: bool) -> None:
+        self.ros_node.set_auto_dispatch(enabled)
+        self._mission_info = dict(self._mission_info, auto_dispatch=enabled)
+        self._update_mission_buttons()
+        self._log(f'다음 미션 출발 방식: {"자동 출발" if enabled else "직접 선택"}')
+
+    def _depart_selected_mission(self) -> None:
+        target = self._depart_target()
+        if target is None or not self._mission_info.get('can_dispatch'):
+            return
+        if QMessageBox.question(
+            self, '미션 출발', f'"{target}" 미션으로 출발할까요?'
+        ) != QMessageBox.Yes:
+            return
+        self.ros_node.dispatch_call(target)
+        self._log(f'미션 출발 선택: {target}')
+
+    def _delete_selected_mission(self) -> None:
+        selected = self._selected_mission()
+        if selected is None:
+            return
+        kind, station = selected
+        if kind == 'active':
+            question = (
+                f'진행 중인 미션 "{station}"을 삭제할까요?\n'
+                '로봇은 그 자리에 멈춥니다. 남은 대기 미션은 출발 버튼으로 보내세요.'
+            )
+        else:
+            question = f'대기 중인 미션 "{station}"을 삭제할까요?'
+        if QMessageBox.question(self, '미션 삭제', question) != QMessageBox.Yes:
+            return
+        self.ros_node.cancel_call(station)
+        self._log(f'미션 삭제 요청: {station}')
+
+    def _clear_waiting_missions(self) -> None:
+        waiting = [station for kind, station, _ in self._mission_rows if kind == 'waiting']
+        if not waiting:
+            return
+        if QMessageBox.question(
+            self, '대기 전체 삭제',
+            f'대기 중인 미션 {len(waiting)}건을 모두 삭제할까요?\n진행 중인 미션은 계속합니다.',
+        ) != QMessageBox.Yes:
+            return
+        for station in waiting:
+            self.ros_node.cancel_call(station)
+        self._log(f'대기 미션 전체 삭제 요청: {", ".join(waiting)}')
 
     # ----- 주행 화면 (이동~작업 완료 대기 동안 전체 표시) -------------------
     def _build_drive_page(self) -> QWidget:
@@ -3439,6 +3686,16 @@ class AmrHmiWindow(QMainWindow):
                 border: 1px solid #1f2a44;
                 border-radius: 10px;
             }
+            QListWidget#MissionList::item {
+                font-size: 18px;
+                font-weight: 700;
+                padding: 10px 8px;
+                border-bottom: 1px solid #1f2a44;
+            }
+            QListWidget#MissionList::item:selected {
+                background: #1e3a8a;
+                color: #f8fafc;
+            }
             QFrame#FormSeparator {
                 background: #334155;
                 border: none;
@@ -3702,6 +3959,45 @@ class AmrHmiWindow(QMainWindow):
                 background: #1b2740;
                 border: 2px solid #33486f;
                 color: #e2e8f0;
+            }
+            QPushButton#MissionButton {
+                background: #3b1d24;
+                border: 2px solid #7f1d1d;
+                color: #fecaca;
+                font-size: 14px;
+            }
+            QPushButton#MissionButton:pressed {
+                background: #7f1d1d;
+                color: #ffffff;
+            }
+            QPushButton#MissionDepartButton {
+                background: #1d4ed8;
+                border: 2px solid #60a5fa;
+                color: #ffffff;
+                font-size: 18px;
+            }
+            QPushButton#MissionDepartButton:pressed {
+                background: #1e3a8a;
+            }
+            QPushButton#MissionDepartButton:disabled {
+                background: #0d1426;
+                border-color: #1e293b;
+                color: #475569;
+            }
+            QPushButton#ModeChoiceButton {
+                background: #1b2740;
+                border: 2px solid #33486f;
+                color: #94a3b8;
+            }
+            QPushButton#ModeChoiceButton:checked {
+                background: #166534;
+                border: 2px solid #4ade80;
+                color: #ffffff;
+            }
+            QPushButton#MissionButton:disabled {
+                background: #0d1426;
+                border-color: #1e293b;
+                color: #475569;
             }
             QPushButton#NodeOptionButton {
                 background: #111a2c;
@@ -5685,8 +5981,11 @@ class AmrHmiWindow(QMainWindow):
             parts.append(f'이동중: {moving}')
         if queue:
             parts.append(f'대기 {len(queue)}: {", ".join(str(q) for q in queue)}')
+            if info.get('can_dispatch') and not info.get('auto_dispatch', True):
+                parts.append('미션 탭에서 출발 선택')
         text = ' / '.join(parts) if parts else '호출 없음'
         self._set_label_text(self.call_queue_label, text)
+        self._update_mission_list(info)
 
         work_required = self.ros_node.robot_work_required
         work_done = self.ros_node.robot_work_done
