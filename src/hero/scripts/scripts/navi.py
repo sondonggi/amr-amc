@@ -161,6 +161,7 @@ class GraphNode:
     robot_work: bool = False
     stop_turn: bool = False
     narrow_zone: str = ""
+    node_type: str = "waypoint"
 
 
 @dataclass
@@ -333,6 +334,10 @@ class LocalNavBridge(Node):
         self._run_local = threading.local()
         self._last_cancel_time = 0.0
         self._active_goal_name = ""
+        # 마지막으로 도착한 목적지. 다음 호출은 이 노드에서 출발한다.
+        self._last_arrived_name = ""
+        # 주행을 시작했지만 목적지에 도착하지 못한 상태(취소·실패·주행 중).
+        self._route_interrupted = False
         self._obstacle_blocked = False
         self._obstacle_blocked_time = 0.0
         self._io_estop_engaged = False
@@ -466,6 +471,7 @@ class LocalNavBridge(Node):
                     robot_work=bool(raw.get("robot_work", False)),
                     stop_turn=bool(raw.get("stop_turn", False)),
                     narrow_zone=str(raw.get("narrow_zone", "") or "").strip().lower(),
+                    node_type=str(raw.get("type", "waypoint") or "waypoint").strip().lower(),
                 )
             except (TypeError, ValueError) as exc:
                 self.get_logger().warn(f"skip node '{name}': {exc}")
@@ -563,6 +569,33 @@ class LocalNavBridge(Node):
                 best_id = node.id
         return best_id
 
+    def _departure_node(self, x: float, y: float) -> Optional[GraphNode]:
+        """로봇이 서 있는 출발 노드. 없으면(엣지 중간에서 재출발) None.
+
+        마지막 도착 노드가 WAYPOINT_ARRIVE_M 안이면 그 노드다. 도착 기록이 맞지
+        않으면, 주행이 끊긴 상태가 아닐 때만(기동 직후·수동 이동 후) 가장 가까운
+        정거장(waypoint 가 아닌 노드)을 쓴다. 주행 중간에 끊긴 경우는 엣지 기준
+        재출발 로직이 맡는다.
+        """
+        last = self.graph.nodes_by_name.get(self._last_arrived_name)
+        if (
+            last is not None
+            and math.hypot(last.x - x, last.y - y) <= WAYPOINT_ARRIVE_M
+        ):
+            return last
+        if self._route_interrupted:
+            return None
+        best: Optional[GraphNode] = None
+        best_dist = WAYPOINT_ARRIVE_M
+        for node in self.graph.nodes_by_id.values():
+            if node.node_type == "waypoint":
+                continue
+            dist = math.hypot(node.x - x, node.y - y)
+            if dist <= best_dist:
+                best_dist = dist
+                best = node
+        return best
+
     def _edges_under_robot(
         self, x: float, y: float
     ) -> List[Tuple[GraphNode, GraphNode, float, float]]:
@@ -646,6 +679,25 @@ class LocalNavBridge(Node):
             return []
         px = pose.pose.position.x
         py = pose.pose.position.y
+
+        # 정거장에 서 있으면 그 노드에서 연결된 엣지로만 출발한다. 옆을 지나는
+        # 다른 경로의 엣지나 좌표가 겹친 노드로 출발하면 엉뚱한 경로를 탄다.
+        origin = self._departure_node(px, py)
+        if origin is not None:
+            path_ids = _shortest_path(
+                self.graph.adjacency, origin.id, target.id
+            )
+            if path_ids:
+                waypoints = self._waypoints_from_ids(path_ids, target)
+                names = " -> ".join(node.name for node in waypoints)
+                self.get_logger().info(
+                    f"depart from node {origin.name}: {names}"
+                )
+                return waypoints
+            self.get_logger().warn(
+                f"no graph path from node {origin.name} -> {target.name}; "
+                "trying edges under robot"
+            )
 
         # 엣지 위에 있으면 가까운 노드가 아니라 그 엣지를 첫 구간으로 쓴다.
         # 단방향에서 앞 노드가 더 가까워도 뒤로 돌아가지 않고 앞으로 이어 간다.
@@ -1725,6 +1777,7 @@ class LocalNavBridge(Node):
             )
             return
 
+        self._route_interrupted = True
         self._nav_thread = threading.Thread(
             target=self._run_route_thread,
             args=(self._run_cancel, name, waypoints, slow_mode),
@@ -2066,6 +2119,8 @@ class LocalNavBridge(Node):
             )
             # 물리 도착 즉시 정지(arrived). 다음 미션은 HMI 완료 버튼으로만 진행.
             self._active_goal_name = ""
+            self._last_arrived_name = destination_name
+            self._route_interrupted = False
             self._set_state("arrived", f"arrived at {destination_name}")
 
             if work_required:
