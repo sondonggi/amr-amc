@@ -47,7 +47,8 @@ from amr_hmi.error_events import (
 
 from PyQt5.QtCore import QObject, QPointF, QProcess, QRectF, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import (
-    QColor, QFont, QFontMetrics, QImage, QPainter, QPen, QPixmap, QPolygonF,
+    QColor, QFont, QFontMetrics, QImage, QPainter, QPainterPath, QPen, QPixmap,
+    QPolygonF,
 )
 from PyQt5.QtWidgets import (
     QAbstractItemView,
@@ -964,6 +965,183 @@ class FitTextLabel(QWidget):
         painter.end()
 
 
+DRIVE_ACCENT = '#22d3ee'
+DRIVE_ACCENT_DIM = '#0e7490'
+DRIVE_PENDING = '#475569'
+DRIVE_PANEL = '#0f1729'
+
+
+class RouteProgressWidget(QWidget):
+    """노선도처럼 경유지를 늘어놓고 로봇이 현재 구간 위를 움직이는 진행 표시."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._stations: List[str] = []
+        self._target = 0
+        self._arrived = False
+        self._moving = False
+        self._fraction = 0.0
+        self._shown = 0.0
+        self._remaining_text = ''
+        self._dash_offset = 0.0
+        self._route_key: Optional[Tuple[Any, ...]] = None
+        self.setMinimumHeight(86)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._on_tick)
+
+    def setRoute(
+        self,
+        stations: List[str],
+        target: int,
+        fraction: float,
+        arrived: bool,
+        moving: bool,
+        remaining_text: str = '',
+    ) -> None:
+        fraction = max(0.0, min(1.0, fraction))
+        key = (tuple(stations), target)
+        if key != self._route_key:
+            # 새 구간이면 로봇 표시를 그 구간 시작점부터 다시 그린다.
+            self._route_key = key
+            self._shown = fraction
+        self._stations = list(stations)
+        self._target = target
+        self._fraction = 1.0 if arrived else fraction
+        self._arrived = arrived
+        self._moving = moving
+        self._remaining_text = remaining_text
+        self.update()
+
+    def showEvent(self, event) -> None:
+        self._timer.start(50)
+        super().showEvent(event)
+
+    def hideEvent(self, event) -> None:
+        self._timer.stop()
+        super().hideEvent(event)
+
+    def _on_tick(self) -> None:
+        changed = False
+        if abs(self._fraction - self._shown) > 0.001:
+            self._shown += (self._fraction - self._shown) * 0.15
+            changed = True
+        if self._moving:
+            self._dash_offset = (self._dash_offset - 0.6) % 16.0
+            changed = True
+        if changed:
+            self.update()
+
+    def paintEvent(self, _event) -> None:
+        stations = self._stations
+        if not stations:
+            return
+        rect = self.rect()
+        n = len(stations)
+        margin = 56.0
+        line_y = 24.0
+        radius = 11.0
+        if n == 1:
+            xs = [rect.width() / 2.0]
+        else:
+            span = rect.width() - 2 * margin
+            xs = [margin + span * i / (n - 1) for i in range(n)]
+        spacing = (xs[1] - xs[0]) if n > 1 else rect.width() - 2 * margin
+        target = max(0, min(self._target, n - 1))
+        accent = QColor(DRIVE_ACCENT)
+        pending = QColor(DRIVE_PENDING)
+
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+
+        prev_x = xs[target - 1] if target > 0 else max(8.0, xs[0] - margin + 8.0)
+        robot_x = prev_x + (xs[target] - prev_x) * self._shown
+
+        solid = QPen(accent, 6, Qt.SolidLine, Qt.RoundCap)
+        dashed = QPen(pending, 4, Qt.CustomDashLine, Qt.RoundCap)
+        dashed.setDashPattern([2.0, 2.0])
+        flowing = QPen(accent, 4, Qt.CustomDashLine, Qt.RoundCap)
+        flowing.setDashPattern([2.0, 2.0])
+        flowing.setDashOffset(self._dash_offset / 4.0)
+
+        def segment(x0: float, x1: float, pen: QPen) -> None:
+            if x1 - x0 > 1.0:
+                painter.setPen(pen)
+                painter.drawLine(QPointF(x0, line_y), QPointF(x1, line_y))
+
+        if target == 0:
+            segment(prev_x, robot_x, solid)
+            segment(robot_x, xs[0], flowing if self._moving else dashed)
+        for i in range(n - 1):
+            if i + 1 < target:
+                segment(xs[i], xs[i + 1], solid)
+            elif i + 1 == target:
+                segment(xs[i], robot_x, solid)
+                segment(robot_x, xs[i + 1], flowing if self._moving else dashed)
+            else:
+                segment(xs[i], xs[i + 1], dashed)
+
+        label_font = QFont(self.font())
+        label_font.setPixelSize(15)
+        label_font.setBold(True)
+        metrics = QFontMetrics(label_font)
+        for i, (x, name) in enumerate(zip(xs, stations)):
+            done = i < target or (i == target and self._arrived)
+            center = QPointF(x, line_y)
+            if done:
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(accent)
+                painter.drawEllipse(center, radius, radius)
+                check = QPainterPath()
+                check.moveTo(x - radius * 0.45, line_y + radius * 0.02)
+                check.lineTo(x - radius * 0.1, line_y + radius * 0.38)
+                check.lineTo(x + radius * 0.5, line_y - radius * 0.35)
+                painter.setPen(QPen(QColor(DRIVE_PANEL), 3, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+                painter.setBrush(Qt.NoBrush)
+                painter.drawPath(check)
+            elif i == target:
+                painter.setPen(QPen(accent, 3))
+                painter.setBrush(QColor(DRIVE_PANEL))
+                painter.drawEllipse(center, radius + 1, radius + 1)
+            else:
+                painter.setPen(QPen(pending, 3))
+                painter.setBrush(QColor(DRIVE_PANEL))
+                painter.drawEllipse(center, radius - 1, radius - 1)
+
+            painter.setFont(label_font)
+            painter.setPen(QColor('#ffffff' if i == target else ('#94a3b8' if done else '#64748b')))
+            label_w = max(40, int(min(spacing, 2 * margin) - 6))
+            text = metrics.elidedText(name, Qt.ElideRight, label_w)
+            painter.drawText(
+                QRectF(x - label_w / 2, line_y + radius + 4, label_w, 20), Qt.AlignCenter, text
+            )
+
+        if not self._arrived:
+            # 로봇 마커: 둥근 몸체에 눈 두 개.
+            body = QRectF(robot_x - 17, line_y - 12, 34, 24)
+            glow = QColor(accent)
+            glow.setAlpha(70)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(glow)
+            painter.drawRoundedRect(body.adjusted(-4, -4, 4, 4), 12, 12)
+            painter.setBrush(accent)
+            painter.drawRoundedRect(body, 9, 9)
+            painter.setBrush(QColor(DRIVE_PANEL))
+            for side in (-1, 1):
+                painter.drawEllipse(QPointF(robot_x + side * 6.5 + 1.5, line_y), 3.2, 4.2)
+
+        if self._remaining_text:
+            info_font = QFont(self.font())
+            info_font.setPixelSize(16)
+            painter.setFont(info_font)
+            painter.setPen(QColor('#94a3b8'))
+            painter.drawText(
+                QRectF(0, line_y + radius + 26, rect.width(), 22), Qt.AlignCenter,
+                self._remaining_text,
+            )
+        painter.end()
+
+
 # ----------------------------------------------------------------------
 # Map widget
 # ----------------------------------------------------------------------
@@ -1521,6 +1699,12 @@ class AmrHmiWindow(QMainWindow):
         self._drive_from: Optional[str] = None
         self._drive_to: Optional[str] = None
         self._last_arrived_node: Optional[str] = None
+        self._drive_phase = ''
+        self._mission_origin_key: Optional[Tuple[Any, ...]] = None
+        self._mission_origin: Optional[str] = None
+        self._leg_key: Optional[Tuple[Any, ...]] = None
+        self._leg_total = 0.0
+        self._leg_fraction = 0.0
         # ---- 시퀀스 편집(호출벨별 경유점 정의) 상태 --------------------
         # 시퀀스 탭은 "실행"이 아니라 호출벨(스테이션)별 경유점 순서를 정의/저장
         # 하는 편집기다. 실제 주행/작업완료는 홈탭(호출벨 흐름)에서 처리한다.
@@ -1595,6 +1779,11 @@ class AmrHmiWindow(QMainWindow):
         self.mapping_timer = QTimer(self)
         self.mapping_timer.timeout.connect(self._refresh_mapping_status)
         self.mapping_timer.start(2000)
+        # 주행 화면 노선도의 로봇 위치만 자주 갱신한다(화면이 떠 있을 때만 계산).
+        self.drive_route_timer = QTimer(self)
+        self.drive_route_timer.timeout.connect(self._refresh_drive_route)
+        self.drive_route_timer.start(300)
+
         self.watchdog_timer = QTimer(self)
         self.watchdog_timer.timeout.connect(self._check_nav_watchdog)
         if self.watchdog_enabled:
@@ -2091,7 +2280,7 @@ class AmrHmiWindow(QMainWindow):
         page.setObjectName('DrivePage')
         layout = QVBoxLayout(page)
         layout.setContentsMargins(4, 2, 4, 2)
-        layout.setSpacing(8)
+        layout.setSpacing(6)
 
         route_row = QHBoxLayout()
         route_row.setSpacing(6)
@@ -2100,7 +2289,7 @@ class AmrHmiWindow(QMainWindow):
             card = QFrame()
             card.setObjectName('DriveCard')
             card_layout = QVBoxLayout(card)
-            card_layout.setContentsMargins(10, 8, 10, 10)
+            card_layout.setContentsMargins(10, 6, 10, 8)
             card_layout.setSpacing(0)
             title = QLabel(caption)
             title.setObjectName('DriveCaption')
@@ -2125,20 +2314,23 @@ class AmrHmiWindow(QMainWindow):
         self.drive_state_label = QLabel('')
         self.drive_state_label.setObjectName('DriveState')
         self.drive_state_label.setAlignment(Qt.AlignCenter)
-        self.drive_state_label.setFixedHeight(48)
+        self.drive_state_label.setFixedHeight(44)
         layout.addWidget(self.drive_state_label)
+
+        self.drive_route = RouteProgressWidget()
+        layout.addWidget(self.drive_route)
 
         bottom = QHBoxLayout()
         bottom.setSpacing(8)
         self.drive_complete_button = QPushButton('작업 완료')
         self.drive_complete_button.setObjectName('DriveCompleteButton')
-        self.drive_complete_button.setFixedHeight(110)
+        self.drive_complete_button.setFixedHeight(84)
         self.drive_complete_button.setEnabled(False)
         self.drive_complete_button.clicked.connect(self.complete_serving)
         bottom.addWidget(self.drive_complete_button, stretch=1)
         menu_button = QPushButton('메뉴')
         menu_button.setObjectName('DriveMenuButton')
-        menu_button.setFixedSize(96, 110)
+        menu_button.setFixedSize(96, 84)
         menu_button.setToolTip('홈 화면으로 (이동 취소·지도 확인)')
         menu_button.clicked.connect(self._dismiss_drive_view)
         bottom.addWidget(menu_button)
@@ -2246,12 +2438,103 @@ class AmrHmiWindow(QMainWindow):
                     )
 
         if self._drive_active:
+            self._drive_phase = phase
             self.drive_from_label.setText(self._drive_from or '-')
             self.drive_to_label.setText(self._drive_to or '-')
             text, style = self._drive_state_text(phase)
             self._set_label_text(self.drive_state_label, text)
             self._set_button_property(self.drive_state_label, 'state', style)
         self._apply_drive_view()
+        self._refresh_drive_route()
+
+    def _refresh_drive_route(self) -> None:
+        if not self._drive_active or self.main_stack.currentWidget() is not self.drive_page:
+            return
+        phase = self._drive_phase
+        info = self.ros_node.call_info
+        step = info.get('step') or {}
+        steps = [str(s) for s in (step.get('steps') or [])]
+        try:
+            index = int(step.get('index', -1))
+        except (TypeError, ValueError):
+            index = -1
+        if steps and 0 <= index < len(steps) and steps[index] == self._drive_to:
+            key = (info.get('mission'), tuple(steps))
+            if key != self._mission_origin_key:
+                # 미션 첫 구간을 본 경우에만 출발지를 맨 앞에 붙인다(중간 재시작이면 생략).
+                self._mission_origin_key = key
+                self._mission_origin = self._drive_from if index == 0 else None
+            origin = [self._mission_origin] if self._mission_origin else []
+            stations = origin + steps
+            target = index + len(origin)
+        else:
+            stations = [self._drive_from or '현재 위치', self._drive_to or '-']
+            target = 1
+
+        arrived = phase in ('serving', 'arrived')
+        obstacle = self.ros_node.obstacle_info
+        moving = (
+            phase == 'moving'
+            and not (obstacle.get('fresh') and obstacle.get('blocked'))
+            and not (self.estop_active or self.ros_node.physical_estop)
+        )
+        fraction, remaining = self._drive_leg_progress((tuple(stations), target))
+        if arrived or remaining is None:
+            remaining_text = ''
+        elif remaining >= 1.5:
+            remaining_text = f'남은 거리 약 {remaining:.0f} m'
+        else:
+            remaining_text = '곧 도착'
+        self.drive_route.setRoute(stations, target, fraction, arrived, moving, remaining_text)
+
+    def _drive_leg_progress(self, leg_key: Tuple[Any, ...]) -> Tuple[float, Optional[float]]:
+        """현재 구간 진행률(0~1)과 남은 거리(m). 진행률은 구간 안에서 뒤로 가지 않는다."""
+        if leg_key != self._leg_key:
+            self._leg_key = leg_key
+            self._leg_total = 0.0
+            self._leg_fraction = 0.0
+        remaining = self._remaining_to_destination()
+        if remaining is None:
+            return self._leg_fraction, None
+        self._leg_total = max(self._leg_total, remaining)
+        if self._leg_total > 0.3:
+            self._leg_fraction = max(self._leg_fraction, 1.0 - remaining / self._leg_total)
+        return self._leg_fraction, remaining
+
+    def _remaining_to_destination(self) -> Optional[float]:
+        """navi 가 보낸 현재 경로를 따라 목적지까지 남은 거리. 경로를 벗어나 있으면 직선거리."""
+        pose = self.ros_node.latest_pose
+        dest = self._node_by_name(self._drive_to)
+        if pose is None or dest is None:
+            return None
+        try:
+            dx, dy = float(dest['x']), float(dest['y'])
+        except (KeyError, TypeError, ValueError):
+            return None
+        px, py = pose['x'], pose['y']
+        direct = math.hypot(dx - px, dy - py)
+        pts = self.ros_node.route_points
+        if len(pts) < 2:
+            return direct
+        best = (math.inf, 0, 0.0)
+        for i in range(len(pts) - 1):
+            ax, ay = pts[i]
+            vx, vy = pts[i + 1][0] - ax, pts[i + 1][1] - ay
+            length2 = vx * vx + vy * vy
+            t = 0.0 if length2 < 1e-9 else max(
+                0.0, min(1.0, ((px - ax) * vx + (py - ay) * vy) / length2)
+            )
+            d = math.hypot(ax + t * vx - px, ay + t * vy - py)
+            if d < best[0]:
+                best = (d, i, t)
+        dist, i, t = best
+        if dist > 1.0:
+            return direct
+        remaining = math.dist(pts[i], pts[i + 1]) * (1.0 - t)
+        for j in range(i + 1, len(pts) - 1):
+            remaining += math.dist(pts[j], pts[j + 1])
+        ex, ey = pts[-1]
+        return remaining + math.hypot(dx - ex, dy - ey)
 
     def _end_drive_session(self) -> None:
         self._drive_active = False
@@ -2259,6 +2542,7 @@ class AmrHmiWindow(QMainWindow):
         self._drive_inactive_since = None
         self._drive_from = None
         self._drive_to = None
+        self._leg_key = None
 
     def _drive_state_text(self, phase: str) -> Tuple[str, str]:
         if self.estop_active or self.ros_node.physical_estop or phase == 'estop':
@@ -2288,7 +2572,9 @@ class AmrHmiWindow(QMainWindow):
             return '이동 취소', ''
         obstacle = self.ros_node.obstacle_info
         if obstacle.get('fresh') and obstacle.get('blocked'):
-            return '장애물로 정지 중' + suffix, 'manual'
+            angle = float(obstacle.get('angle') or 0.0)
+            side = '정면' if abs(angle) < 15.0 else ('좌측' if angle > 0 else '우측')
+            return f'{side}에 장애물이 있어 잠시 멈췄어요' + suffix, 'manual'
         return '이동 중' + suffix, 'moving'
 
     # ----- 수동 탭 (누르는 동안만 움직이는 조그) -------------------------

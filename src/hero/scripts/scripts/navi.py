@@ -1852,6 +1852,8 @@ class LocalNavBridge(Node):
                 return None, deadline
 
             attempt += 1
+            if attempt > 1:
+                self._begin_speed_ramp()
             self._publish_route_path(path)
             self._set_state(
                 "navigating",
