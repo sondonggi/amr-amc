@@ -162,6 +162,9 @@ class GraphNode:
     stop_turn: bool = False
     narrow_zone: str = ""
     node_type: str = "waypoint"
+    # 목적지(또는 출발지)일 때만 경로에 넣는다. 다른 목적지로 가는 최단경로가
+    # 이 노드를 지나는 엣지(전용 진입로)를 지름길로 쓰지 않게 한다.
+    dest_only: bool = False
 
 
 @dataclass
@@ -222,7 +225,9 @@ def _shortest_path(
     adj: Dict[int, List[Tuple[int, float]]],
     start_id: int,
     goal_id: int,
+    no_pass_through: frozenset = frozenset(),
 ) -> List[int]:
+    """no_pass_through 노드는 goal 일 때만 들어간다(start 는 이미 그 위이므로 허용)."""
     if start_id == goal_id:
         return [start_id]
     parent: Dict[int, Optional[int]] = {start_id: None}
@@ -235,6 +240,8 @@ def _shortest_path(
         if current_distance > distance.get(current, math.inf):
             continue
         for neighbor, edge_length in adj.get(current, ()):
+            if neighbor in no_pass_through and neighbor != goal_id:
+                continue
             new_distance = current_distance + max(edge_length, 0.001)
             if new_distance >= distance.get(neighbor, math.inf):
                 continue
@@ -472,6 +479,7 @@ class LocalNavBridge(Node):
                     stop_turn=bool(raw.get("stop_turn", False)),
                     narrow_zone=str(raw.get("narrow_zone", "") or "").strip().lower(),
                     node_type=str(raw.get("type", "waypoint") or "waypoint").strip().lower(),
+                    dest_only=bool(raw.get("dest_only", False)),
                 )
             except (TypeError, ValueError) as exc:
                 self.get_logger().warn(f"skip node '{name}': {exc}")
@@ -631,10 +639,31 @@ class LocalNavBridge(Node):
         """
         if dst.id == target.id:
             return [src.id, dst.id]
-        tail = _shortest_path(self.graph.adjacency, dst.id, target.id)
+        tail = self._graph_route(dst.id, target.id)
         if not tail:
             return []
         return [src.id] + tail
+
+    def _graph_route(self, start_id: int, goal_id: int) -> List[int]:
+        """경유 금지(dest_only) 노드를 지나지 않는 최단경로. 없을 때만 관통을 허용한다."""
+        blocked = frozenset(
+            nid for nid, node in self.graph.nodes_by_id.items()
+            if node.dest_only
+        )
+        path = _shortest_path(self.graph.adjacency, start_id, goal_id, blocked)
+        if path:
+            return path
+        path = _shortest_path(self.graph.adjacency, start_id, goal_id)
+        if path:
+            through = [
+                self.graph.nodes_by_id[nid].name
+                for nid in path[1:-1] if nid in blocked
+            ]
+            self.get_logger().warn(
+                f"no route avoiding dest_only nodes; passing through {through} "
+                "(add a bypass edge to avoid this)"
+            )
+        return path
 
     def _route_resume_cost(
         self, path_ids: List[int], x: float, y: float
@@ -684,9 +713,7 @@ class LocalNavBridge(Node):
         # 다른 경로의 엣지나 좌표가 겹친 노드로 출발하면 엉뚱한 경로를 탄다.
         origin = self._departure_node(px, py)
         if origin is not None:
-            path_ids = _shortest_path(
-                self.graph.adjacency, origin.id, target.id
-            )
+            path_ids = self._graph_route(origin.id, target.id)
             if path_ids:
                 waypoints = self._waypoints_from_ids(path_ids, target)
                 names = " -> ".join(node.name for node in waypoints)
@@ -727,9 +754,7 @@ class LocalNavBridge(Node):
             )
             return []
 
-        path_ids = _shortest_path(
-            self.graph.adjacency, start_id, target.id
-        )
+        path_ids = self._graph_route(start_id, target.id)
         if not path_ids:
             self.get_logger().error(
                 f"no graph path {start_id} -> {target.id}; refuse to move"
@@ -886,7 +911,11 @@ class LocalNavBridge(Node):
         return True
 
     def _rotate_in_place(
-        self, target_yaw: float, deadline: float, corner_name: str
+        self,
+        target_yaw: float,
+        deadline: float,
+        corner_name: str,
+        ignore_obstacle: bool = False,
     ) -> Optional[bool]:
         """제자리에서 target_yaw 로 회전한다(navi 가 /cmd_vel 직접 구동).
 
@@ -911,7 +940,8 @@ class LocalNavBridge(Node):
                 return None
 
             # 회전 중 전방 장애물/비상정지면 멈추고 풀릴 때까지 대기(정렬은 유지).
-            if self._motion_held():
+            # ignore_obstacle 이면 전방 장애물만 무시한다(게이트도 제자리 회전은 통과시킨다).
+            if self._motion_held(include_obstacle=not ignore_obstacle):
                 self._publish_zero_cmd_vel()
                 last_mag = 0.0
                 settle = 0
@@ -1646,7 +1676,7 @@ class LocalNavBridge(Node):
             self._active_goal_name = ""
             self._set_state("idle", "localization recovered")
 
-    def _motion_held(self) -> bool:
+    def _motion_held(self, include_obstacle: bool = True) -> bool:
         """주행을 잠시 멈춰야 하는 상태인지.
 
         전방 장애물, 물리 비상정지, 위치 점수 일시정지를 본다. 셋 다 미션을
@@ -1655,13 +1685,13 @@ class LocalNavBridge(Node):
         튀어나가지 않게 하기 위해서다.
         """
         if (
-            self._obstacle_blocked
+            (include_obstacle and self._obstacle_blocked)
             or self._operator_hold
             or self._localization_paused
         ):
             return True
         recent = max(
-            self._obstacle_blocked_time,
+            self._obstacle_blocked_time if include_obstacle else 0.0,
             self._io_estop_time,
             self._estop_time,
             self._manual_time,
@@ -2077,7 +2107,10 @@ class LocalNavBridge(Node):
                         f"aligning to taught heading at {goal_node.name}",
                     )
                     turn_result = self._rotate_in_place(
-                        goal_node.yaw, deadline, f"{goal_node.name} final"
+                        goal_node.yaw,
+                        deadline,
+                        f"{goal_node.name} final",
+                        ignore_obstacle=True,
                     )
                     if turn_result is None:
                         return

@@ -3436,6 +3436,18 @@ class AmrHmiWindow(QMainWindow):
             '제자리 회전하고, 방향 정렬 완료 후 다시 출발합니다.'
         )
         action_row.addWidget(self.stop_turn_check, stretch=1)
+
+        # 전용 진입로 노드: 이 노드가 목적지일 때만 지나간다. 다른 목적지로 가는
+        # 최단경로가 이 노드가 있는 경로를 지름길로 쓰지 않는다.
+        self.dest_only_check = QPushButton('경유 금지')
+        self.dest_only_check.setCheckable(True)
+        self.dest_only_check.setObjectName('NodeOptionButton')
+        self.dest_only_check.setFixedHeight(28)
+        self.dest_only_check.setToolTip(
+            '선택하면 이 노드가 목적지일 때만 이 노드를 지나는 경로를 씁니다. '
+            '다른 곳으로 갈 때는 더 짧더라도 이 노드를 거치지 않습니다.'
+        )
+        action_row.addWidget(self.dest_only_check, stretch=1)
         basic_layout.addLayout(action_row)
         basic_layout.addStretch(1)
 
@@ -5234,6 +5246,7 @@ class AmrHmiWindow(QMainWindow):
             self.wait_spin.setValue(float(self.selected_node.get('wait_sec', 0.0) or 0.0))
             self.robot_work_check.setChecked(bool(self.selected_node.get('robot_work', False)))
             self.stop_turn_check.setChecked(bool(self.selected_node.get('stop_turn', False)))
+            self.dest_only_check.setChecked(bool(self.selected_node.get('dest_only', False)))
             marker = str(self.selected_node.get('narrow_zone', '') or '').lower()
             marker_index = self.narrow_zone_combo.findData(marker)
             self.narrow_zone_combo.setCurrentIndex(max(marker_index, 0))
@@ -5813,6 +5826,7 @@ class AmrHmiWindow(QMainWindow):
             'wait_sec': round(self.wait_spin.value(), 1),
             'robot_work': self.robot_work_check.isChecked(),
             'stop_turn': self.stop_turn_check.isChecked(),
+            'dest_only': self.dest_only_check.isChecked(),
             'narrow_zone': str(self.narrow_zone_combo.currentData() or ''),
         })
         if old_name and old_name != name:
