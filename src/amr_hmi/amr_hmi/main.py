@@ -262,6 +262,14 @@ JOG_SPEEDS = (
 DRIVE_VIEW_EXIT_SEC = 2.0
 # 출발지는 이 반경 안의 가장 가까운 노드로 표시한다. 없으면 "현재 위치".
 DRIVE_FROM_RADIUS_M = 1.5
+# 노드가 속한 공정. 그래프 노드의 'process' 키에 저장하며 '' 는 없음.
+NODE_PROCESS_NONE = '없음'
+NODE_PROCESSES = (
+    '사출 in', '사출 out',
+    '도금 in', '도금 out',
+    '조립 in', '조립 out',
+    '포장실', 'Home',
+)
 
 
 # ----------------------------------------------------------------------
@@ -985,8 +993,8 @@ class RouteProgressWidget(QWidget):
         self._remaining_text = ''
         self._dash_offset = 0.0
         self._route_key: Optional[Tuple[Any, ...]] = None
-        self.setMinimumHeight(86)
-        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.setMinimumHeight(72)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._on_tick)
 
@@ -1038,9 +1046,14 @@ class RouteProgressWidget(QWidget):
             return
         rect = self.rect()
         n = len(stations)
-        margin = 56.0
-        line_y = 24.0
+        margin = 76.0
         radius = 11.0
+        label_px = 22
+        label_h = 26.0
+        info_h = 20.0
+        # 로봇 마커 위쪽(15)부터 남은 거리 글자 아래까지를 세로 가운데에 둔다.
+        content_h = 15.0 + radius + 2.0 + label_h + info_h
+        line_y = max(15.0, (rect.height() - content_h) / 2.0 + 15.0)
         if n == 1:
             xs = [rect.width() / 2.0]
         else:
@@ -1082,7 +1095,7 @@ class RouteProgressWidget(QWidget):
                 segment(xs[i], xs[i + 1], dashed)
 
         label_font = QFont(self.font())
-        label_font.setPixelSize(15)
+        label_font.setPixelSize(label_px)
         label_font.setBold(True)
         metrics = QFontMetrics(label_font)
         for i, (x, name) in enumerate(zip(xs, stations)):
@@ -1113,7 +1126,7 @@ class RouteProgressWidget(QWidget):
             label_w = max(40, int(min(spacing, 2 * margin) - 6))
             text = metrics.elidedText(name, Qt.ElideRight, label_w)
             painter.drawText(
-                QRectF(x - label_w / 2, line_y + radius + 4, label_w, 20), Qt.AlignCenter, text
+                QRectF(x - label_w / 2, line_y + radius + 2, label_w, label_h), Qt.AlignCenter, text
             )
 
         if not self._arrived:
@@ -1132,11 +1145,11 @@ class RouteProgressWidget(QWidget):
 
         if self._remaining_text:
             info_font = QFont(self.font())
-            info_font.setPixelSize(16)
+            info_font.setPixelSize(18)
             painter.setFont(info_font)
             painter.setPen(QColor('#94a3b8'))
             painter.drawText(
-                QRectF(0, line_y + radius + 26, rect.width(), 22), Qt.AlignCenter,
+                QRectF(0, line_y + radius + 2 + label_h, rect.width(), info_h), Qt.AlignCenter,
                 self._remaining_text,
             )
         painter.end()
@@ -1712,6 +1725,8 @@ class AmrHmiWindow(QMainWindow):
         # 저장 형식: local_graph.json 의 "sequences" 키
         #   { "1": ["1-1","1-2","1"], "2": [...] }  (값=노드 이름 순서 목록)
         self._sequences: Dict[str, List[str]] = {}   # 스테이션 -> 경유점 이름 순서
+        # "sequence_models" 키: 스테이션 -> 시퀀스를 수행하는 제품 모델명
+        self._sequence_models: Dict[str, str] = {}
         self._seq_edit_station: Optional[str] = None  # 현재 편집 중인 호출벨
         self._seq_edit_steps: List[str] = []          # 편집 중 경유점 이름(작업본)
         self._seq_edit_dirty: bool = False            # 미저장 변경 여부
@@ -1808,8 +1823,12 @@ class AmrHmiWindow(QMainWindow):
         layout = QVBoxLayout(root)
         layout.setContentsMargins(10, 8, 10, 8)
         layout.setSpacing(8)
+        self._root_layout = layout
 
-        layout.addLayout(self._build_header())
+        self.header_widget = QWidget()
+        self.header_widget.setLayout(self._build_header())
+        self.header_widget.layout().setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self.header_widget)
 
         self.tabs = QTabWidget()
         self.tabs.setDocumentMode(False)
@@ -2276,66 +2295,109 @@ class AmrHmiWindow(QMainWindow):
 
     # ----- 주행 화면 (이동~작업 완료 대기 동안 전체 표시) -------------------
     def _build_drive_page(self) -> QWidget:
+        # 헤더 없이 화면 전체를 같은 높이 4칸으로 쓴다:
+        # 호기/모델명 · 공정 이동(출발 → 도착) · 남은 거리 노선도 · 작업 완료.
         page = QWidget()
         page.setObjectName('DrivePage')
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(4, 2, 4, 2)
+        layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(6)
 
-        route_row = QHBoxLayout()
-        route_row.setSpacing(6)
+        def card() -> QFrame:
+            frame = QFrame()
+            frame.setObjectName('DriveCard')
+            frame.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+            return frame
 
-        def place_card(caption: str, color: str) -> Tuple[QFrame, FitTextLabel]:
-            card = QFrame()
-            card.setObjectName('DriveCard')
-            card_layout = QVBoxLayout(card)
-            card_layout.setContentsMargins(10, 6, 10, 8)
-            card_layout.setSpacing(0)
-            title = QLabel(caption)
-            title.setObjectName('DriveCaption')
-            title.setAlignment(Qt.AlignCenter)
-            card_layout.addWidget(title)
-            name = FitTextLabel(max_px=110, color=color)
-            card_layout.addWidget(name, stretch=1)
-            return card, name
+        def caption(text: str) -> QLabel:
+            label = QLabel(text)
+            label.setObjectName('DriveCaption')
+            label.setAlignment(Qt.AlignCenter)
+            return label
 
-        from_card, self.drive_from_label = place_card('출발지', '#cbd5e1')
-        to_card, self.drive_to_label = place_card('목적지', '#ffffff')
-        to_card.setProperty('target', 'true')
+        # 1) 호기 / 모델명
+        info_card = card()
+        info_row = QHBoxLayout(info_card)
+        info_row.setContentsMargins(14, 4, 14, 4)
+        info_row.setSpacing(14)
+        self.drive_robot_label = FitTextLabel(max_px=64, color='#ffffff')
+        self.drive_model_label = FitTextLabel(max_px=64, color='#ffffff')
+        for text, value in (('호기', self.drive_robot_label), ('모델명', self.drive_model_label)):
+            cap = caption(text)
+            cap.setFixedWidth(84)
+            divider = QFrame()
+            divider.setObjectName('DriveDivider')
+            divider.setFixedWidth(2)
+            info_row.addWidget(cap)
+            info_row.addWidget(divider)
+            info_row.addWidget(value, stretch=1)
+        layout.addWidget(info_card, stretch=6)
+
+        # 2) 공정 이동: 출발 공정 → 도착 공정
+        process_card = card()
+        process_card.setProperty('target', 'true')
+        process_row = QHBoxLayout(process_card)
+        process_row.setContentsMargins(14, 4, 14, 4)
+        process_row.setSpacing(6)
+        self.drive_from_label = FitTextLabel(max_px=72, color='#cbd5e1')
+        self.drive_to_label = FitTextLabel(max_px=72, color='#ffffff')
         arrow = QLabel('➜')
         arrow.setObjectName('DriveArrow')
         arrow.setAlignment(Qt.AlignCenter)
-        arrow.setFixedWidth(64)
-        route_row.addWidget(from_card, stretch=1)
-        route_row.addWidget(arrow)
-        route_row.addWidget(to_card, stretch=1)
-        layout.addLayout(route_row, stretch=1)
+        arrow.setFixedWidth(128)
+        process_row.addWidget(self.drive_from_label, stretch=1)
+        process_row.addWidget(arrow)
+        process_row.addWidget(self.drive_to_label, stretch=1)
+        layout.addWidget(process_card, stretch=6)
 
+        # 3) 남은 거리 노선도
+        route_card = card()
+        route_layout = QVBoxLayout(route_card)
+        route_layout.setContentsMargins(6, 0, 6, 0)
+        self.drive_route = RouteProgressWidget()
+        route_layout.addWidget(self.drive_route)
+        layout.addWidget(route_card, stretch=4)
+
+        # 상태 안내(예: 도착 — 작업 완료를 눌러 주세요)는 작업 완료 바로 위에 둔다.
         self.drive_state_label = QLabel('')
         self.drive_state_label.setObjectName('DriveState')
         self.drive_state_label.setAlignment(Qt.AlignCenter)
-        self.drive_state_label.setFixedHeight(44)
         layout.addWidget(self.drive_state_label)
 
-        self.drive_route = RouteProgressWidget()
-        layout.addWidget(self.drive_route)
-
+        # 4) 작업 완료: 위 칸들의 절반 높이 (헤더가 숨겨지므로 비상정지/메뉴를 옆에 둔다)
         bottom = QHBoxLayout()
-        bottom.setSpacing(8)
+        bottom.setSpacing(6)
         self.drive_complete_button = QPushButton('작업 완료')
         self.drive_complete_button.setObjectName('DriveCompleteButton')
-        self.drive_complete_button.setFixedHeight(84)
         self.drive_complete_button.setEnabled(False)
         self.drive_complete_button.clicked.connect(self.complete_serving)
-        bottom.addWidget(self.drive_complete_button, stretch=1)
+        self.drive_estop_button = QPushButton('비상정지')
+        self.drive_estop_button.setObjectName('DangerButton')
+        self.drive_estop_button.setFixedWidth(120)
+        self.drive_estop_button.setStyleSheet('font-size: 24px; font-weight: 800;')
+        self.drive_estop_button.clicked.connect(
+            lambda: self.set_emergency_stop(not self.estop_active)
+        )
         menu_button = QPushButton('메뉴')
         menu_button.setObjectName('DriveMenuButton')
-        menu_button.setFixedSize(96, 84)
+        menu_button.setFixedWidth(96)
         menu_button.setToolTip('홈 화면으로 (이동 취소·지도 확인)')
         menu_button.clicked.connect(self._dismiss_drive_view)
+        for button in (self.drive_complete_button, self.drive_estop_button, menu_button):
+            button.setSizePolicy(button.sizePolicy().horizontalPolicy(), QSizePolicy.Expanding)
+        bottom.addWidget(self.drive_complete_button, stretch=1)
+        bottom.addWidget(self.drive_estop_button)
         bottom.addWidget(menu_button)
-        layout.addLayout(bottom)
+        layout.addLayout(bottom, stretch=3)
         return page
+
+    def _drive_process_text(self, name: Optional[str]) -> str:
+        """노드의 공정(예: 사출 OUT). 공정이 없으면 노드 이름을 그대로 쓴다."""
+        node = self._node_by_name(name)
+        process = str((node or {}).get('process', '') or '').strip()
+        if process:
+            return process.replace(' in', ' IN').replace(' out', ' OUT')
+        return name or '-'
 
     def _show_drive_view(self) -> None:
         self._drive_dismissed = False
@@ -2353,6 +2415,11 @@ class AmrHmiWindow(QMainWindow):
             if show:
                 self._stop_jog()
             self.main_stack.setCurrentWidget(target)
+            self.header_widget.setVisible(not show)
+            if show:
+                self._root_layout.setContentsMargins(4, 4, 4, 4)
+            else:
+                self._root_layout.setContentsMargins(10, 8, 10, 8)
         return_visible = self._drive_active and self._drive_dismissed
         if self.drive_return_btn.isVisible() != return_visible:
             self.drive_return_btn.setVisible(return_visible)
@@ -2439,8 +2506,15 @@ class AmrHmiWindow(QMainWindow):
 
         if self._drive_active:
             self._drive_phase = phase
-            self.drive_from_label.setText(self._drive_from or '-')
-            self.drive_to_label.setText(self._drive_to or '-')
+            self.drive_from_label.setText(self._drive_process_text(self._drive_from))
+            self.drive_to_label.setText(self._drive_process_text(self._drive_to))
+            mission = self.ros_node.call_info.get('mission')
+            self.drive_robot_label.setText(robot_display_name() or '-')
+            model = self._sequence_models.get(str(mission), '') if mission else ''
+            self.drive_model_label.setText(model or '-')
+            estop_text = '해제' if self.estop_active else '비상정지'
+            if self.drive_estop_button.text() != estop_text:
+                self.drive_estop_button.setText(estop_text)
             text, style = self._drive_state_text(phase)
             self._set_label_text(self.drive_state_label, text)
             self._set_button_property(self.drive_state_label, 'state', style)
@@ -2890,7 +2964,19 @@ class AmrHmiWindow(QMainWindow):
         seq_layout.setSpacing(8)
         self.seq_edit_title = QLabel('시퀀스 (호출벨 선택)')
         self.seq_edit_title.setObjectName('SectionTitle')
-        seq_layout.addWidget(self.seq_edit_title)
+        self.seq_model_edit = QLineEdit()
+        self.seq_model_edit.setPlaceholderText('모델명')
+        self.seq_model_edit.setFixedHeight(32)
+        self.seq_model_edit.setMinimumWidth(80)
+        self.seq_model_edit.textEdited.connect(self._seq_model_edited)
+        title_row = QHBoxLayout()
+        title_row.setSpacing(6)
+        title_row.addWidget(self.seq_edit_title, stretch=1)
+        model_label = QLabel('모델명')
+        model_label.setObjectName('FieldLabel')
+        title_row.addWidget(model_label)
+        title_row.addWidget(self.seq_model_edit, stretch=1)
+        seq_layout.addLayout(title_row)
 
         seq_hint = QLabel('적은 순서만 갑니다. 복귀가 필요하면 마지막에 T1/T2를 넣으세요.')
         seq_hint.setObjectName('HintLabel')
@@ -2947,6 +3033,12 @@ class AmrHmiWindow(QMainWindow):
                 if isinstance(value, list):
                     result[str(key)] = [str(v) for v in value]
         self._sequences = result
+        raw_models = self._extra_graph_keys.get('sequence_models', {})
+        self._sequence_models = {
+            str(key): str(value).strip()
+            for key, value in (raw_models.items() if isinstance(raw_models, dict) else [])
+            if str(value).strip()
+        }
 
     def _populate_seq_bells(self) -> None:
         """호출벨(스테이션) 목록을 채운다. home 타입은 제외."""
@@ -2962,6 +3054,9 @@ class AmrHmiWindow(QMainWindow):
             listed.add(name)
             count = len(self._sequences.get(name, []))
             suffix = f'  ({count}개)' if count else '  (미설정)'
+            model = self._sequence_models.get(name, '')
+            if model:
+                suffix += f' · {model}'
             item = QListWidgetItem(f'{name}{suffix}')
             item.setData(Qt.UserRole, name)
             self.seq_bell_list.addItem(item)
@@ -3012,8 +3107,15 @@ class AmrHmiWindow(QMainWindow):
                 return
         self._seq_edit_station = station
         self._seq_edit_steps = list(self._sequences.get(station, []))
+        self.seq_model_edit.setText(self._sequence_models.get(station, ''))
         self._seq_edit_dirty = False
         self._seq_edit_refresh_list()
+        self._update_seq_edit_ui()
+
+    def _seq_model_edited(self, _text: str) -> None:
+        if self._seq_edit_station is None:
+            return
+        self._seq_edit_dirty = True
         self._update_seq_edit_ui()
 
     def _seq_edit_add(self) -> None:
@@ -3078,8 +3180,14 @@ class AmrHmiWindow(QMainWindow):
             self._sequences[station] = list(self._seq_edit_steps)
         else:
             self._sequences.pop(station, None)
-        # local_graph.json 의 "sequences" 키로 영속화(navi 는 무시하는 추가 키).
+        model = self.seq_model_edit.text().strip()
+        if model:
+            self._sequence_models[station] = model
+        else:
+            self._sequence_models.pop(station, None)
+        # local_graph.json 의 "sequences"/"sequence_models" 키로 영속화(navi 는 무시하는 추가 키).
         self._extra_graph_keys['sequences'] = self._sequences
+        self._extra_graph_keys['sequence_models'] = self._sequence_models
         try:
             self._write_graph()
         except Exception as e:
@@ -3091,6 +3199,7 @@ class AmrHmiWindow(QMainWindow):
         self._log(
             f'시퀀스 저장: {station} = '
             + (' → '.join(self._seq_edit_steps) if self._seq_edit_steps else '(삭제)')
+            + (f' (모델 {model})' if model else '')
         )
 
     def _seq_edit_refresh_list(self) -> None:
@@ -3114,6 +3223,9 @@ class AmrHmiWindow(QMainWindow):
         else:
             self._set_label_text(self.seq_edit_title, '시퀀스 (호출벨 선택)')
         self.seq_add_btn.setEnabled(has_station)
+        self.seq_model_edit.setEnabled(has_station)
+        if not has_station:
+            self.seq_model_edit.clear()
         self.seq_up_btn.setEnabled(has_station)
         self.seq_down_btn.setEnabled(has_station)
         self.seq_remove_btn.setEnabled(has_station)
@@ -3286,6 +3398,11 @@ class AmrHmiWindow(QMainWindow):
 
         self.name_edit = QLineEdit()
         self.name_edit.setPlaceholderText('예: home')
+        self.process_combo = QComboBox()
+        self.process_combo.addItem(NODE_PROCESS_NONE, '')
+        for process in NODE_PROCESSES:
+            self.process_combo.addItem(process, process)
+        self._configure_scroll_combo(self.process_combo)
         self.type_combo = QComboBox()
         self.type_combo.addItems(['home', 'station', 'waypoint', 'charger', 'pickup', 'drop'])
         self._configure_scroll_combo(self.type_combo)
@@ -3302,7 +3419,7 @@ class AmrHmiWindow(QMainWindow):
         self.wait_spin.setSuffix(' 초')
         self.wait_spin.setToolTip('0 = 대기 없음, 도착 후 정지 상태로 기다릴 시간')
         for widget in (
-            self.name_edit, self.type_combo,
+            self.name_edit, self.process_combo, self.type_combo,
             self.x_spin, self.y_spin, self.yaw_spin, self.vel_spin,
             self.wait_spin,
         ):
@@ -3330,6 +3447,7 @@ class AmrHmiWindow(QMainWindow):
         name_type_row.setSpacing(8)
         for label_text, widget in (
             ('이름', self.name_edit),
+            ('공정', self.process_combo),
             ('타입', self.type_combo),
         ):
             cell = QVBoxLayout()
@@ -4181,9 +4299,14 @@ class AmrHmiWindow(QMainWindow):
                 font-weight: 700;
                 letter-spacing: 2px;
             }
+            QFrame#DriveDivider {
+                background: #334155;
+                border: none;
+            }
             QLabel#DriveArrow {
+                background: transparent;
                 color: #60a5fa;
-                font-size: 44px;
+                font-size: 88px;
                 font-weight: 800;
             }
             QLabel#DriveState {
@@ -4467,9 +4590,11 @@ class AmrHmiWindow(QMainWindow):
         for node in self._sorted_nodes():
             wait_sec = float(node.get('wait_sec', 0.0) or 0.0)
             wait_text = f" · 대기 {wait_sec:g}초" if wait_sec > 0.0 else ""
+            process = str(node.get('process', '') or '')
+            process_text = f" · {process}" if process else ""
             item = QListWidgetItem(
                 f"{node.get('name', '')}   ({node.get('type', 'station')})"
-                f"{wait_text}"
+                f"{process_text}{wait_text}"
             )
             item.setData(Qt.UserRole, node)
             self.destination_list.addItem(item)
@@ -5238,6 +5363,7 @@ class AmrHmiWindow(QMainWindow):
         self.selected_node = items[0].data(Qt.UserRole) if items else None
         if self.selected_node:
             self.name_edit.setText(self.selected_node.get('name', ''))
+            self._select_process(str(self.selected_node.get('process', '') or ''))
             self.type_combo.setCurrentText(self.selected_node.get('type', 'station'))
             self.x_spin.setValue(float(self.selected_node.get('x', 0.0)))
             self.y_spin.setValue(float(self.selected_node.get('y', 0.0)))
@@ -5308,6 +5434,12 @@ class AmrHmiWindow(QMainWindow):
             self._fill_bell_station_combo(self.bell_name_combo)
         if hasattr(self, 'bell_edit_name_combo'):
             self._fill_bell_station_combo(self.bell_edit_name_combo)
+
+    def _select_process(self, process: str) -> None:
+        combo = self.process_combo
+        if process and combo.findData(process) < 0:
+            combo.addItem(process, process)
+        combo.setCurrentIndex(max(combo.findData(process), 0))
 
     def _select_combo_data(self, combo: QComboBox, value: Optional[str]) -> None:
         if not value:
@@ -5818,6 +5950,7 @@ class AmrHmiWindow(QMainWindow):
             created = True
         node.update({
             'name': name,
+            'process': str(self.process_combo.currentData() or ''),
             'type': self.type_combo.currentText(),
             'x': self.x_spin.value(),
             'y': self.y_spin.value(),
@@ -5865,6 +5998,9 @@ class AmrHmiWindow(QMainWindow):
             ]
         self._sequences = updated
         self._extra_graph_keys['sequences'] = self._sequences
+        if old_name in self._sequence_models:
+            self._sequence_models[new_name] = self._sequence_models.pop(old_name)
+            self._extra_graph_keys['sequence_models'] = self._sequence_models
         if self._seq_edit_station == old_name:
             self._seq_edit_station = new_name
         self._seq_edit_steps = [
@@ -5887,6 +6023,7 @@ class AmrHmiWindow(QMainWindow):
         self.selected_node = None
         self.map_widget.set_selected_node(None)
         self.name_edit.clear()
+        self._select_process('')
         self.type_combo.setCurrentText('waypoint')
         self._log('새 노드 입력 모드')
 
@@ -6091,6 +6228,8 @@ class AmrHmiWindow(QMainWindow):
                 updated[key] = kept
         self._sequences = updated
         self._extra_graph_keys['sequences'] = self._sequences
+        if self._sequence_models.pop(name, None) is not None:
+            self._extra_graph_keys['sequence_models'] = self._sequence_models
         if self._seq_edit_station == name:
             self._seq_edit_station = None
             self._seq_edit_steps = []
