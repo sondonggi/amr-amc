@@ -915,7 +915,6 @@ class LocalNavBridge(Node):
         target_yaw: float,
         deadline: float,
         corner_name: str,
-        ignore_obstacle: bool = False,
     ) -> Optional[bool]:
         """제자리에서 target_yaw 로 회전한다(navi 가 /cmd_vel 직접 구동).
 
@@ -939,9 +938,9 @@ class LocalNavBridge(Node):
                 self._publish_zero_cmd_vel()
                 return None
 
-            # 회전 중 전방 장애물/비상정지면 멈추고 풀릴 때까지 대기(정렬은 유지).
-            # ignore_obstacle 이면 전방 장애물만 무시한다(게이트도 제자리 회전은 통과시킨다).
-            if self._motion_held(include_obstacle=not ignore_obstacle):
+            # 제자리 회전은 전진하지 않으므로 전방 장애물은 무시한다(게이트도 제자리
+            # 회전은 통과시킨다). 비상정지/위치 정지/수동 전환이면 멈추고 풀릴 때까지 대기.
+            if self._motion_held(include_obstacle=False):
                 self._publish_zero_cmd_vel()
                 last_mag = 0.0
                 settle = 0
@@ -2110,7 +2109,6 @@ class LocalNavBridge(Node):
                         goal_node.yaw,
                         deadline,
                         f"{goal_node.name} final",
-                        ignore_obstacle=True,
                     )
                     if turn_result is None:
                         return
