@@ -934,6 +934,7 @@ class FitTextLabel(QWidget):
         self._text = ''
         self._max_px = max_px
         self._color = QColor(color)
+        self._background: Optional[QColor] = None
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.setMinimumHeight(40)
 
@@ -951,26 +952,70 @@ class FitTextLabel(QWidget):
             self._color = target
             self.update()
 
+    def setBackground(self, color: Optional[str]) -> None:
+        """둥근 바탕색. None 이면 바탕 없음. 글자색은 바탕 밝기에 맞춰 바꾼다."""
+        target = QColor(color) if color else None
+        if target != self._background:
+            self._background = target
+            self.update()
+
     def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setRenderHint(QPainter.TextAntialiasing)
+        pen = self._color
+        if self._background is not None:
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(self._background)
+            painter.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 12, 12)
+            bg = self._background
+            if 0.299 * bg.red() + 0.587 * bg.green() + 0.114 * bg.blue() > 150:
+                pen = QColor('#0b1220')
         if not self._text:
+            painter.end()
             return
-        rect = self.rect().adjusted(4, 0, -4, 0)
+        pad_x = 14 if self._background is not None else 4
+        rect = self.rect().adjusted(pad_x, 6, -pad_x, -6)
         font = QFont(self.font())
         font.setBold(True)
-        size = min(self._max_px, max(12, rect.height()))
-        while size > 12:
+        # 글꼴 높이가 아니라 실제 글자 외곽으로 맞춰 칸을 꽉 채운다.
+        size = min(self._max_px, max(12, int(rect.height() * 1.6)))
+        while True:
             font.setPixelSize(size)
             metrics = QFontMetrics(font)
-            if metrics.horizontalAdvance(self._text) <= rect.width():
+            tight = metrics.tightBoundingRect(self._text)
+            if size <= 12 or (
+                metrics.horizontalAdvance(self._text) <= rect.width()
+                and tight.height() <= rect.height()
+            ):
                 break
             size -= 2
-        font.setPixelSize(size)
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.TextAntialiasing)
         painter.setFont(font)
-        painter.setPen(self._color)
-        painter.drawText(rect, Qt.AlignCenter, self._text)
+        painter.setPen(pen)
+        x = rect.x() + (rect.width() - metrics.horizontalAdvance(self._text)) / 2.0
+        baseline = rect.y() + (rect.height() - tight.height()) / 2.0 - tight.y()
+        painter.drawText(QPointF(x, baseline), self._text)
         painter.end()
+
+
+# 주행 화면 공정 바탕색. 공정 이름에 들어 있는 낱말로 고른다.
+DRIVE_PROCESS_COLORS = (
+    ('도금', '#facc15'),
+    ('포장', '#7c3aed'),
+    ('조립', '#16a34a'),
+    ('home', '#38bdf8'),
+    ('홈', '#38bdf8'),
+    ('사출', '#a21caf'),
+    ('검사', '#2563eb'),
+)
+
+
+def drive_process_color(text: str) -> Optional[str]:
+    lowered = str(text or '').casefold()
+    for word, color in DRIVE_PROCESS_COLORS:
+        if word in lowered:
+            return color
+    return None
 
 
 DRIVE_ACCENT = '#22d3ee'
@@ -1050,7 +1095,7 @@ class RouteProgressWidget(QWidget):
         radius = 11.0
         label_px = 22
         label_h = 26.0
-        info_h = 20.0
+        info_h = 40.0
         # 로봇 마커 위쪽(15)부터 남은 거리 글자 아래까지를 세로 가운데에 둔다.
         content_h = 15.0 + radius + 2.0 + label_h + info_h
         line_y = max(15.0, (rect.height() - content_h) / 2.0 + 15.0)
@@ -1145,9 +1190,10 @@ class RouteProgressWidget(QWidget):
 
         if self._remaining_text:
             info_font = QFont(self.font())
-            info_font.setPixelSize(18)
+            info_font.setPixelSize(36)
+            info_font.setBold(True)
             painter.setFont(info_font)
-            painter.setPen(QColor('#94a3b8'))
+            painter.setPen(QColor('#cbd5e1'))
             painter.drawText(
                 QRectF(0, line_y + radius + 2 + label_h, rect.width(), info_h), Qt.AlignCenter,
                 self._remaining_text,
@@ -2309,59 +2355,53 @@ class AmrHmiWindow(QMainWindow):
             frame.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
             return frame
 
-        def caption(text: str) -> QLabel:
-            label = QLabel(text)
-            label.setObjectName('DriveCaption')
-            label.setAlignment(Qt.AlignCenter)
-            return label
-
-        # 1) 호기 / 모델명
+        # 1) 호기 / 모델명 (제목 없이 값만 칸을 채운다)
         info_card = card()
         info_row = QHBoxLayout(info_card)
-        info_row.setContentsMargins(14, 4, 14, 4)
-        info_row.setSpacing(14)
-        self.drive_robot_label = FitTextLabel(max_px=64, color='#ffffff')
-        self.drive_model_label = FitTextLabel(max_px=64, color='#ffffff')
-        for text, value in (('호기', self.drive_robot_label), ('모델명', self.drive_model_label)):
-            cap = caption(text)
-            cap.setFixedWidth(84)
-            divider = QFrame()
-            divider.setObjectName('DriveDivider')
-            divider.setFixedWidth(2)
-            info_row.addWidget(cap)
-            info_row.addWidget(divider)
-            info_row.addWidget(value, stretch=1)
-        layout.addWidget(info_card, stretch=6)
+        info_row.setContentsMargins(10, 2, 10, 2)
+        info_row.setSpacing(10)
+        self.drive_robot_label = FitTextLabel(max_px=240, color='#ffffff')
+        self.drive_model_label = FitTextLabel(max_px=240, color='#ffffff')
+        divider = QFrame()
+        divider.setObjectName('DriveDivider')
+        divider.setFixedWidth(2)
+        info_row.addWidget(self.drive_robot_label, stretch=1)
+        info_row.addWidget(divider)
+        info_row.addWidget(self.drive_model_label, stretch=1)
+        layout.addWidget(info_card, stretch=4)
 
-        # 2) 공정 이동: 출발 공정 → 도착 공정
+        # 2) 공정 이동: 출발 공정 → 도착 공정 (공정별 바탕색)
         process_card = card()
         process_card.setProperty('target', 'true')
         process_row = QHBoxLayout(process_card)
-        process_row.setContentsMargins(14, 4, 14, 4)
+        process_row.setContentsMargins(6, 6, 6, 6)
         process_row.setSpacing(6)
-        self.drive_from_label = FitTextLabel(max_px=72, color='#cbd5e1')
-        self.drive_to_label = FitTextLabel(max_px=72, color='#ffffff')
+        self.drive_from_label = FitTextLabel(max_px=240, color='#ffffff')
+        self.drive_to_label = FitTextLabel(max_px=240, color='#ffffff')
         arrow = QLabel('➜')
         arrow.setObjectName('DriveArrow')
         arrow.setAlignment(Qt.AlignCenter)
-        arrow.setFixedWidth(128)
+        arrow.setFixedWidth(96)
+        arrow.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Ignored)
         process_row.addWidget(self.drive_from_label, stretch=1)
         process_row.addWidget(arrow)
         process_row.addWidget(self.drive_to_label, stretch=1)
-        layout.addWidget(process_card, stretch=6)
+        layout.addWidget(process_card, stretch=5)
 
         # 3) 남은 거리 노선도
         route_card = card()
         route_layout = QVBoxLayout(route_card)
         route_layout.setContentsMargins(6, 0, 6, 0)
         self.drive_route = RouteProgressWidget()
+        self.drive_route.setMinimumHeight(96)
         route_layout.addWidget(self.drive_route)
-        layout.addWidget(route_card, stretch=4)
+        layout.addWidget(route_card)
 
         # 상태 안내(예: 도착 — 작업 완료를 눌러 주세요)는 작업 완료 바로 위에 둔다.
         self.drive_state_label = QLabel('')
         self.drive_state_label.setObjectName('DriveState')
         self.drive_state_label.setAlignment(Qt.AlignCenter)
+        self.drive_state_label.setFixedHeight(74)
         layout.addWidget(self.drive_state_label)
 
         # 4) 작업 완료: 위 칸들의 절반 높이 (헤더가 숨겨지므로 비상정지/메뉴를 옆에 둔다)
@@ -2506,8 +2546,12 @@ class AmrHmiWindow(QMainWindow):
 
         if self._drive_active:
             self._drive_phase = phase
-            self.drive_from_label.setText(self._drive_process_text(self._drive_from))
-            self.drive_to_label.setText(self._drive_process_text(self._drive_to))
+            for label, name in (
+                (self.drive_from_label, self._drive_from), (self.drive_to_label, self._drive_to),
+            ):
+                text = self._drive_process_text(name)
+                label.setText(text)
+                label.setBackground(drive_process_color(text))
             mission = self.ros_node.call_info.get('mission')
             self.drive_robot_label.setText(robot_display_name() or '-')
             model = self._sequence_models.get(str(mission), '') if mission else ''
@@ -4292,13 +4336,6 @@ class AmrHmiWindow(QMainWindow):
             QFrame#DriveCard[target="true"] {
                 border: 3px solid #1d4ed8;
             }
-            QLabel#DriveCaption {
-                background: transparent;
-                color: #94a3b8;
-                font-size: 20px;
-                font-weight: 700;
-                letter-spacing: 2px;
-            }
             QFrame#DriveDivider {
                 background: #334155;
                 border: none;
@@ -4306,7 +4343,7 @@ class AmrHmiWindow(QMainWindow):
             QLabel#DriveArrow {
                 background: transparent;
                 color: #60a5fa;
-                font-size: 88px;
+                font-size: 72px;
                 font-weight: 800;
             }
             QLabel#DriveState {
