@@ -72,6 +72,9 @@ from PyQt5.QtWidgets import (
     QScrollArea,
     QSizePolicy,
     QStackedWidget,
+    QStyle,
+    QStyleOptionButton,
+    QStylePainter,
     QTabWidget,
     QTextEdit,
     QVBoxLayout,
@@ -268,6 +271,7 @@ NODE_PROCESSES = (
     '사출 in', '사출 out',
     '도금 in', '도금 out',
     '조립 in', '조립 out',
+    '검사 in', '검사 out',
     '포장실', 'Home',
 )
 
@@ -995,6 +999,52 @@ class FitTextLabel(QWidget):
         x = rect.x() + (rect.width() - metrics.horizontalAdvance(self._text)) / 2.0
         baseline = rect.y() + (rect.height() - tight.height()) / 2.0 - tight.y()
         painter.drawText(QPointF(x, baseline), self._text)
+
+
+class FitTextButton(QPushButton):
+    """버튼 칸에 들어가는 가장 큰 글자로 그린다. 글자의 '\\n' 은 줄을 나눈다.
+
+    바탕/테두리/글자색은 스타일시트를 그대로 따르고 글자 크기만 직접 정한다.
+    """
+
+    def __init__(self, text: str, max_px: int = 96, pad: int = 8) -> None:
+        super().__init__(text)
+        self._max_px = max_px
+        self._pad = pad
+
+    def paintEvent(self, _event) -> None:
+        painter = QStylePainter(self)
+        option = QStyleOptionButton()
+        self.initStyleOption(option)
+        option.text = ''
+        painter.drawControl(QStyle.CE_PushButton, option)
+        lines = [line for line in self.text().split('\n') if line] or ['']
+        if not any(lines):
+            return
+        painter.setRenderHint(QPainter.TextAntialiasing)
+        rect = QRectF(self.rect()).adjusted(self._pad, self._pad, -self._pad, -self._pad)
+        font = QFont(self.font())
+        font.setBold(True)
+        size = min(self._max_px, max(12, int(rect.height() * 1.6)))
+        while True:
+            font.setPixelSize(size)
+            metrics = QFontMetrics(font)
+            tights = [metrics.tightBoundingRect(line) for line in lines]
+            line_h = max(t.height() for t in tights)
+            gap = line_h * 0.2
+            total_h = line_h * len(lines) + gap * (len(lines) - 1)
+            width = max(metrics.horizontalAdvance(line) for line in lines)
+            if size <= 12 or (width <= rect.width() and total_h <= rect.height()):
+                break
+            size -= 2
+        painter.setFont(font)
+        painter.setPen(self.palette().color(self.foregroundRole()))
+        top = rect.y() + (rect.height() - total_h) / 2.0
+        for i, (line, tight) in enumerate(zip(lines, tights)):
+            x = rect.x() + (rect.width() - metrics.horizontalAdvance(line)) / 2.0
+            row_top = top + i * (line_h + gap)
+            baseline = row_top + (line_h - tight.height()) / 2.0 - tight.y()
+            painter.drawText(QPointF(x, baseline), line)
         painter.end()
 
 
@@ -1022,6 +1072,15 @@ DRIVE_ACCENT = '#22d3ee'
 DRIVE_ACCENT_DIM = '#0e7490'
 DRIVE_PENDING = '#475569'
 DRIVE_PANEL = '#0f1729'
+DRIVE_ESTOP_TEXT = '비상\n정지'
+# 주행 화면 상태 안내 글자색 (스타일 상태별). 테두리/바탕은 QFrame#DriveState 스타일.
+DRIVE_STATE_COLORS = {
+    '': '#cbd5e1',
+    'moving': '#93c5fd',
+    'done': '#86efac',
+    'manual': '#fcd34d',
+    'estop': '#fecaca',
+}
 
 
 class RouteProgressWidget(QWidget):
@@ -1091,10 +1150,11 @@ class RouteProgressWidget(QWidget):
             return
         rect = self.rect()
         n = len(stations)
-        margin = 76.0
+        margin = 120.0
         radius = 11.0
-        label_px = 22
-        label_h = 26.0
+        label_px = 44
+        label_min_px = 26
+        label_h = 50.0
         info_h = 40.0
         # 로봇 마커 위쪽(15)부터 남은 거리 글자 아래까지를 세로 가운데에 둔다.
         content_h = 15.0 + radius + 2.0 + label_h + info_h
@@ -1140,9 +1200,17 @@ class RouteProgressWidget(QWidget):
                 segment(xs[i], xs[i + 1], dashed)
 
         label_font = QFont(self.font())
-        label_font.setPixelSize(label_px)
         label_font.setBold(True)
-        metrics = QFontMetrics(label_font)
+        label_w = max(40, int(min(spacing, 2 * margin) - 6))
+        # 가장 긴 이름이 칸에 들어가도록 모든 이름을 같은 크기로 줄인다.
+        size = label_px
+        while True:
+            label_font.setPixelSize(size)
+            metrics = QFontMetrics(label_font)
+            widest = max(metrics.horizontalAdvance(name) for name in stations)
+            if size <= label_min_px or widest <= label_w:
+                break
+            size -= 2
         for i, (x, name) in enumerate(zip(xs, stations)):
             done = i < target or (i == target and self._arrived)
             center = QPointF(x, line_y)
@@ -1168,7 +1236,6 @@ class RouteProgressWidget(QWidget):
 
             painter.setFont(label_font)
             painter.setPen(QColor('#ffffff' if i == target else ('#94a3b8' if done else '#64748b')))
-            label_w = max(40, int(min(spacing, 2 * margin) - 6))
             text = metrics.elidedText(name, Qt.ElideRight, label_w)
             painter.drawText(
                 QRectF(x - label_w / 2, line_y + radius + 2, label_w, label_h), Qt.AlignCenter, text
@@ -2393,34 +2460,36 @@ class AmrHmiWindow(QMainWindow):
         route_layout = QVBoxLayout(route_card)
         route_layout.setContentsMargins(6, 0, 6, 0)
         self.drive_route = RouteProgressWidget()
-        self.drive_route.setMinimumHeight(96)
+        self.drive_route.setMinimumHeight(122)
         route_layout.addWidget(self.drive_route)
         layout.addWidget(route_card)
 
-        # 상태 안내(예: 도착 — 작업 완료를 눌러 주세요)는 작업 완료 바로 위에 둔다.
-        self.drive_state_label = QLabel('')
-        self.drive_state_label.setObjectName('DriveState')
-        self.drive_state_label.setAlignment(Qt.AlignCenter)
-        self.drive_state_label.setFixedHeight(74)
-        layout.addWidget(self.drive_state_label)
+        # 상태 안내(예: 장애물로 멈춤, 도착 — 작업 완료를 눌러 주세요)는 작업 완료 바로 위에 둔다.
+        self.drive_state_frame = QFrame()
+        self.drive_state_frame.setObjectName('DriveState')
+        self.drive_state_frame.setFixedHeight(62)
+        state_layout = QHBoxLayout(self.drive_state_frame)
+        state_layout.setContentsMargins(8, 2, 8, 2)
+        self.drive_state_label = FitTextLabel(max_px=60, color=DRIVE_STATE_COLORS[''])
+        state_layout.addWidget(self.drive_state_label)
+        layout.addWidget(self.drive_state_frame)
 
-        # 4) 작업 완료: 위 칸들의 절반 높이 (헤더가 숨겨지므로 비상정지/메뉴를 옆에 둔다)
+        # 4) 작업 완료 (헤더가 숨겨지므로 비상정지/메뉴를 옆에 둔다)
         bottom = QHBoxLayout()
         bottom.setSpacing(6)
-        self.drive_complete_button = QPushButton('작업 완료')
+        self.drive_complete_button = FitTextButton('작업 완료', max_px=64, pad=10)
         self.drive_complete_button.setObjectName('DriveCompleteButton')
         self.drive_complete_button.setEnabled(False)
         self.drive_complete_button.clicked.connect(self.complete_serving)
-        self.drive_estop_button = QPushButton('비상정지')
+        self.drive_estop_button = FitTextButton(DRIVE_ESTOP_TEXT, pad=6)
         self.drive_estop_button.setObjectName('DangerButton')
-        self.drive_estop_button.setFixedWidth(120)
-        self.drive_estop_button.setStyleSheet('font-size: 24px; font-weight: 800;')
+        self.drive_estop_button.setFixedWidth(130)
         self.drive_estop_button.clicked.connect(
             lambda: self.set_emergency_stop(not self.estop_active)
         )
-        menu_button = QPushButton('메뉴')
+        menu_button = FitTextButton('메뉴', pad=8)
         menu_button.setObjectName('DriveMenuButton')
-        menu_button.setFixedWidth(96)
+        menu_button.setFixedWidth(130)
         menu_button.setToolTip('홈 화면으로 (이동 취소·지도 확인)')
         menu_button.clicked.connect(self._dismiss_drive_view)
         for button in (self.drive_complete_button, self.drive_estop_button, menu_button):
@@ -2428,7 +2497,7 @@ class AmrHmiWindow(QMainWindow):
         bottom.addWidget(self.drive_complete_button, stretch=1)
         bottom.addWidget(self.drive_estop_button)
         bottom.addWidget(menu_button)
-        layout.addLayout(bottom, stretch=3)
+        layout.addLayout(bottom, stretch=5)
         return page
 
     def _drive_process_text(self, name: Optional[str]) -> str:
@@ -2556,12 +2625,13 @@ class AmrHmiWindow(QMainWindow):
             self.drive_robot_label.setText(robot_display_name() or '-')
             model = self._sequence_models.get(str(mission), '') if mission else ''
             self.drive_model_label.setText(model or '-')
-            estop_text = '해제' if self.estop_active else '비상정지'
+            estop_text = '해제' if self.estop_active else DRIVE_ESTOP_TEXT
             if self.drive_estop_button.text() != estop_text:
                 self.drive_estop_button.setText(estop_text)
             text, style = self._drive_state_text(phase)
-            self._set_label_text(self.drive_state_label, text)
-            self._set_button_property(self.drive_state_label, 'state', style)
+            self.drive_state_label.setText(text)
+            self.drive_state_label.setColor(DRIVE_STATE_COLORS.get(style, DRIVE_STATE_COLORS['']))
+            self._set_button_property(self.drive_state_frame, 'state', style)
         self._apply_drive_view()
         self._refresh_drive_route()
 
@@ -2675,9 +2745,9 @@ class AmrHmiWindow(QMainWindow):
         except (TypeError, ValueError):
             total, index = 0, -1
         if mission and total > 1 and 0 <= index < total:
-            suffix = f'   ·   호출 {mission}  {index + 1}/{total}'
+            suffix = f'  ·  호출 {mission}  {index + 1}/{total}'
         elif mission:
-            suffix = f'   ·   호출 {mission}'
+            suffix = f'  ·  호출 {mission}'
         if phase == 'serving':
             if self.ros_node.robot_work_required and not self.ros_node.robot_work_done:
                 return '로봇 작업 중 — 끝나면 작업 완료' + suffix, 'manual'
@@ -4346,33 +4416,25 @@ class AmrHmiWindow(QMainWindow):
                 font-size: 72px;
                 font-weight: 800;
             }
-            QLabel#DriveState {
+            QFrame#DriveState {
                 background: #0f1729;
                 border: 2px solid #1f2a44;
                 border-radius: 10px;
-                color: #cbd5e1;
-                font-size: 22px;
-                font-weight: 700;
             }
-            QLabel#DriveState[state="moving"] {
+            QFrame#DriveState[state="moving"] {
                 border: 2px solid #1d4ed8;
-                color: #93c5fd;
             }
-            QLabel#DriveState[state="done"] {
+            QFrame#DriveState[state="done"] {
                 border: 2px solid #16a34a;
-                color: #86efac;
             }
-            QLabel#DriveState[state="manual"] {
+            QFrame#DriveState[state="manual"] {
                 border: 2px solid #f59e0b;
-                color: #fcd34d;
             }
-            QLabel#DriveState[state="estop"] {
+            QFrame#DriveState[state="estop"] {
                 background: #450a0a;
                 border: 2px solid #ef4444;
-                color: #fecaca;
             }
             QPushButton#DriveMenuButton {
-                font-size: 20px;
                 border-radius: 14px;
             }
             QPushButton#DriveCompleteButton {
