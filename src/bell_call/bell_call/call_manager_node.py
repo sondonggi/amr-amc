@@ -46,6 +46,9 @@ ST_SERVING = "serving"
 ST_RETURNING = "returning"
 
 SLOW_GOAL_PREFIX = "slow@"
+# navi.py 는 로봇 작업 중이거나 취소 직후에 받은 goal 을 상태 발행 없이 버린다.
+# 이 시간 안에 응답이 없으면 같은 goal 을 다시 보낸다.
+GOAL_ACK_TIMEOUT_SEC = 5.0
 
 
 def _dispatch_settings_path() -> str:
@@ -87,6 +90,7 @@ class CallManagerNode(Node):
         self._last_nav = ST_IDLE
         self._external_move = False     # HMI가 /goal_node 로 보낸 수동 이동
         self._last_sent_goal = ("", -1e9)  # 자기 goal 메아리 구분용 (이름, 시각)
+        self._goal_acked = True         # 보낸 goal 에 navi 가 상태로 응답했는지
 
         # 호출벨(스테이션)별 시퀀스: {"1": ["1-1","1-2","1"], ...}
         # HMI 시퀀스 탭이 local_graph.json 의 "sequences" 키로 저장한다. 호출벨을
@@ -223,6 +227,8 @@ class CallManagerNode(Node):
     def _on_nav_state(self, msg: String):
         nav = (msg.data or "").strip()
         self._last_nav = nav or ST_IDLE
+        if nav in ("navigating", "arrived", "failed", "canceled", "estoped"):
+            self._goal_acked = True
         # 우리가 디스패치한 목적지에 대한 종료 상태에만 반응
         if nav == "arrived":
             self._external_move = False
@@ -422,6 +428,7 @@ class CallManagerNode(Node):
         msg = String()
         msg.data = f"{SLOW_GOAL_PREFIX}{station}" if self.slow_mode else station
         self._last_sent_goal = (station, self._now())
+        self._goal_acked = False
         self.goal_pub.publish(msg)
         self.get_logger().info(f"호출 처리 -> '{station}' 전송  대기열={self.queue}")
         self._publish_queue()
@@ -476,6 +483,13 @@ class CallManagerNode(Node):
                 and self._now() - self._serve_started >= self.serve_timeout):
             self.get_logger().info(f"서빙 timeout({self.serve_timeout:.0f}s) — 자동 완료")
             self._complete_current("timeout")
+        if (self.state in (ST_NAVIGATING, ST_RETURNING) and not self._goal_acked
+                and self._now() - self._last_sent_goal[1] >= GOAL_ACK_TIMEOUT_SEC):
+            self.get_logger().warn(
+                f"'{self.current}' 이동 명령에 navi 응답 없음 "
+                f"({GOAL_ACK_TIMEOUT_SEC:.0f}s) — 다시 전송"
+            )
+            self._send_goal(self.current)
         # 늦게 접속한 구독자(HMI)도 현재 상태를 받도록 주기적 재발행
         self._publish_queue()
 
