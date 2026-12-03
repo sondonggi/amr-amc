@@ -927,6 +927,100 @@ class HmiRosNode(Node):
             self._scan_points_map = points
 
 
+# 화면 테마. 기본은 옅은 하늘색(light), HERO_HMI_THEME=dark 면 예전 어두운 테마.
+HMI_LIGHT_THEME = os.environ.get('HERO_HMI_THEME', 'light').strip().lower() != 'dark'
+
+
+def themed(dark: str, light: str) -> str:
+    return light if HMI_LIGHT_THEME else dark
+
+
+# 어두운 테마 스타일시트의 색 -> 옅은 하늘색 테마 색.
+LIGHT_STYLE_COLORS = {
+    # 바탕
+    '#0b1220': '#c4e4f8', '#0a1020': '#e4f3fc', '#080e1b': '#e4f3fc',
+    '#0f1729': '#ffffff', '#111a2c': '#ffffff', '#1b2740': '#ffffff',
+    '#0d1426': '#eef4f8', '#131c33': '#e0f2fe', '#223153': '#e0f2fe',
+    '#29416a': '#e0f2fe', '#1e293b': '#d5e3ee',
+    # 테두리
+    '#1f2a44': '#b6d8ee', '#33486f': '#8cc2e6', '#2a3a5e': '#8cc2e6',
+    '#334155': '#a9cbe3', '#3f5a8a': '#5fb0e0', '#4f6f9f': '#5fb0e0',
+    # 글자
+    '#cbd5e1': '#23415f', '#e2e8f0': '#0c2d4d', '#f1f5f9': '#0c2d4d',
+    '#a8b6cc': '#3d6385', '#94a3b8': '#5a7891', '#64748b': '#7d95aa',
+    '#475569': '#9db2c3', '#f8fafc': '#ffffff', '#dbeafe': '#075985',
+    # 강조(파랑 -> 하늘)
+    '#1d4ed8': '#0284c7', '#2563eb': '#0ea5e9', '#3b82f6': '#38bdf8',
+    '#60a5fa': '#0ea5e9', '#93c5fd': '#0369a1', '#1e3a8a': '#0369a1',
+    '#38bdf8': '#0284c7',
+    # 상태색
+    '#14532d': '#dcfce7', '#166534': '#16a34a', '#86efac': '#15803d',
+    '#4ade80': '#22c55e', '#7f1d1d': '#dc2626', '#fee2e2': '#ffffff',
+    '#fecaca': '#b91c1c', '#fca5a5': '#b91c1c', '#450a0a': '#fee2e2',
+    '#3b1d24': '#fff1f2', '#713f12': '#fef3c7', '#fcd34d': '#b45309',
+}
+
+# 색 대응만으로는 어색한 곳(투명 바탕, 연한 바탕 위 글자 등)을 덮어쓴다.
+LIGHT_STYLE_OVERRIDES = """
+    QWidget { background: transparent; }
+    QMainWindow, QDialog, QMessageBox, QMenu, QWidget#DrivePage { background: #c4e4f8; }
+    QComboBox QAbstractItemView, QComboBox QFrame { background: #ffffff; color: #0c2d4d; }
+    QTabBar::tab:hover:!selected { color: #0369a1; }
+    QLabel#AlarmBanner[state="alert"] { background: #fee2e2; border: 2px solid #ef4444; }
+    QLabel#AlarmBanner[state="warn"] { border: 2px solid #f59e0b; }
+    QPushButton#MissionButton { border: 2px solid #fca5a5; }
+    QPushButton#MissionButton:pressed { color: #ffffff; }
+    QPushButton#ModeButton[manual="true"] { background: #fffbeb; }
+    QFrame#DriveState[state="manual"] { background: #fffbeb; }
+    QFrame#DriveState[state="done"] { background: #f0fdf4; }
+    QFrame#DriveState[state="moving"] { background: #f0f9ff; }
+    QPushButton#GhostButton:hover { color: #0369a1; }
+"""
+
+
+def light_stylesheet(dark_css: str) -> str:
+    css = re.sub(
+        r'#[0-9a-fA-F]{6}',
+        lambda m: LIGHT_STYLE_COLORS.get(m.group(0).lower(), m.group(0)),
+        dark_css,
+    )
+    return css + LIGHT_STYLE_OVERRIDES
+
+
+class ArrowWidget(QWidget):
+    """칸 크기에 맞춰 굵은 오른쪽 화살표를 그린다."""
+
+    def __init__(self, color: str) -> None:
+        super().__init__()
+        self._color = QColor(color)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.setMinimumHeight(20)
+
+    def paintEvent(self, _event) -> None:
+        h = self.height() - 6.0
+        length = min(self.width() - 12.0, h * 2.0)
+        if h <= 4 or length <= 4:
+            return
+        x0 = (self.width() - length) / 2.0
+        cy = self.height() / 2.0
+        head = min(length * 0.5, h * 0.9)
+        shaft = h * 0.22
+        points = [
+            QPointF(x0, cy - shaft), QPointF(x0 + length - head, cy - shaft),
+            QPointF(x0 + length - head, cy - h / 2.0), QPointF(x0 + length, cy),
+            QPointF(x0 + length - head, cy + h / 2.0), QPointF(x0 + length - head, cy + shaft),
+            QPointF(x0, cy + shaft),
+        ]
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        pen = QPen(self._color, 4)
+        pen.setJoinStyle(Qt.RoundJoin)
+        painter.setPen(pen)
+        painter.setBrush(self._color)
+        painter.drawPolygon(QPolygonF(points))
+        painter.end()
+
+
 class FitTextLabel(QWidget):
     """주어진 영역에 들어가는 가장 큰 글자로 한 줄을 그린다.
 
@@ -973,13 +1067,15 @@ class FitTextLabel(QWidget):
             painter.setBrush(self._background)
             painter.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 12, 12)
             bg = self._background
-            if 0.299 * bg.red() + 0.587 * bg.green() + 0.114 * bg.blue() > 150:
-                pen = QColor('#0b1220')
+            bright = 0.299 * bg.red() + 0.587 * bg.green() + 0.114 * bg.blue() > 150
+            pen = QColor('#0b1220') if bright else QColor('#ffffff')
         if not self._text:
             painter.end()
             return
-        pad_x = 14 if self._background is not None else 4
-        rect = self.rect().adjusted(pad_x, 6, -pad_x, -6)
+        small = self.height() < 60
+        pad_x = (8 if small else 14) if self._background is not None else 4
+        pad_y = 3 if small else 6
+        rect = self.rect().adjusted(pad_x, pad_y, -pad_x, -pad_y)
         font = QFont(self.font())
         font.setBold(True)
         # 글꼴 높이가 아니라 실제 글자 외곽으로 맞춰 칸을 꽉 채운다.
@@ -1068,19 +1164,142 @@ def drive_process_color(text: str) -> Optional[str]:
     return None
 
 
-DRIVE_ACCENT = '#22d3ee'
+DRIVE_ACCENT = themed('#22d3ee', '#0ea5e9')
 DRIVE_ACCENT_DIM = '#0e7490'
-DRIVE_PENDING = '#475569'
-DRIVE_PANEL = '#0f1729'
+DRIVE_PENDING = themed('#475569', '#b6cadb')
+DRIVE_PANEL = themed('#0f1729', '#ffffff')
+# 주행 화면 글자: 주 글자 / 지난 정거장 / 남은 정거장 / 남은 거리
+DRIVE_TEXT = themed('#ffffff', '#0c2d4d')
+DRIVE_TEXT_DONE = themed('#94a3b8', '#5a7891')
+DRIVE_TEXT_PENDING = themed('#64748b', '#94a3b8')
+DRIVE_TEXT_INFO = themed('#cbd5e1', '#23415f')
+# 노선도 로봇 그림자 (#AARRGGBB)
+DRIVE_SHADOW = themed('#66000000', '#330c2d4d')
+# 지도 위 이름표(노드 정보, 호기)
+MAP_TAG_FILL = QColor(255, 255, 255, 235) if HMI_LIGHT_THEME else QColor(15, 23, 41, 235)
+MAP_TAG_TEXT = themed('#dbeafe', '#0c2d4d')
 DRIVE_ESTOP_TEXT = '비상\n정지'
+# 공정 이동별 운반물. 키는 (출발 공정, 도착 공정) — 노드 'process' 값을 소문자로.
+DRIVE_CARGO_LABELS = {
+    ('사출 out', '도금 in'): 'NON PIN',
+    ('도금 out', '조립 in'): '도금 PIN',
+    ('조립 out', '검사 in'): '제품(검사대기)',
+    ('검사 out', '포장실'): '검사(입고대기)',
+}
+DRIVE_ARROW_COLOR = themed('#60a5fa', '#0ea5e9')
+# 가운데 칸 폭: 화살표만 / 화살표 + 운반물
+DRIVE_ARROW_W = 120
+DRIVE_CARGO_W = 190
 # 주행 화면 상태 안내 글자색 (스타일 상태별). 테두리/바탕은 QFrame#DriveState 스타일.
 DRIVE_STATE_COLORS = {
-    '': '#cbd5e1',
-    'moving': '#93c5fd',
-    'done': '#86efac',
-    'manual': '#fcd34d',
-    'estop': '#fecaca',
+    '': themed('#cbd5e1', '#23415f'),
+    'moving': themed('#93c5fd', '#0369a1'),
+    'done': themed('#86efac', '#15803d'),
+    'manual': themed('#fcd34d', '#b45309'),
+    'estop': themed('#fecaca', '#b91c1c'),
 }
+
+
+AMR_ROBOT_H = 31.0
+# 로봇 LED 띠 색: 이동 / 멈춤(장애물·비상정지) / 도착
+AMR_LED_COLORS = {
+    'moving': '#22d3ee',
+    'stopped': '#f59e0b',
+    'arrived': '#22c55e',
+}
+
+
+def paint_amr_robot(
+    painter: QPainter,
+    cx: float,
+    ground_y: float,
+    scale: float,
+    roll: float = 0.0,
+    state: str = 'moving',
+) -> None:
+    """2.5D 저상 AMR. 바퀴 바닥이 ground_y 에 닿는다.
+
+    흰 몸체, 검은 상판과 하단 범퍼, 모서리 LED 띠, 빨간 비상정지 버튼.
+    roll 은 바퀴 회전각(rad), state 는 LED 색(AMR_LED_COLORS)과 흐름을 정한다.
+    """
+    dx, dy = 16.0, -11.0
+    painter.save()
+    painter.translate(cx, ground_y)
+    painter.scale(scale, scale)
+    painter.translate(-6.0, 0.0)
+    painter.setRenderHint(QPainter.Antialiasing)
+
+    def slab(x, yb, w, h, front, top, side, radius=2.5, edge='#0b0f17') -> None:
+        """앞면·윗면·옆면이 보이는 판. 앞면 모서리는 둥글게 그린다."""
+        painter.setPen(QPen(QColor(edge), 0.9, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        painter.setBrush(QColor(side))
+        painter.drawPolygon(QPolygonF([
+            QPointF(x + w - radius, yb - h), QPointF(x + w + dx, yb - h + dy),
+            QPointF(x + w + dx, yb + dy), QPointF(x + w - radius, yb),
+        ]))
+        painter.setBrush(QColor(top))
+        painter.drawPolygon(QPolygonF([
+            QPointF(x + radius, yb - h), QPointF(x + w - radius, yb - h),
+            QPointF(x + w + dx, yb - h + dy), QPointF(x + dx + radius, yb - h + dy),
+        ]))
+        painter.setBrush(QColor(front))
+        painter.drawRoundedRect(QRectF(x, yb - h, w, h), radius, radius)
+
+    # 하단 검은 범퍼
+    slab(-35, -0.5, 64, 4.5, '#111827', '#1f2937', '#0b0f17', radius=2.2)
+    # 바퀴: 범퍼 밑으로 살짝 보이며 돈다.
+    painter.setPen(Qt.NoPen)
+    painter.setBrush(QColor('#0b0f17'))
+    painter.drawEllipse(QPointF(-6.0, -2.6), 3.2, 3.2)
+    painter.setBrush(QColor('#6b7280'))
+    painter.drawEllipse(
+        QPointF(-6.0 + math.cos(roll) * 1.8, -2.6 + math.sin(roll) * 1.8), 0.9, 0.9)
+
+    # 흰 몸체
+    slab(-33, -5, 60, 11, '#f8fafc', '#e5e7eb', '#d1d5db', radius=3.0, edge='#64748b')
+    painter.setPen(QPen(QColor('#cbd5e1'), 0.8))
+    for sx in (-20.0, 14.0):
+        painter.drawLine(QPointF(sx, -15.2), QPointF(sx, -5.8))
+    # 옆면 패널 이음선
+    painter.drawLine(QPointF(27 + dx * 0.5, -16 + dy * 0.5), QPointF(27 + dx * 0.5, -5 + dy * 0.5))
+
+    # LED 띠 (앞면 양쪽 모서리 + 옆면). 이동 중에는 빛이 앞으로 흐른다.
+    led = QColor(AMR_LED_COLORS.get(state, AMR_LED_COLORS['moving']))
+    glow = QColor(led)
+    glow.setAlpha(90)
+    segments = [
+        (QPointF(-31, -8.2), QPointF(-23, -8.2)),
+        (QPointF(17, -8.2), QPointF(25, -8.2)),
+        (QPointF(28 + dx * 0.2, -8.2 + dy * 0.2), QPointF(28 + dx * 0.8, -8.2 + dy * 0.8)),
+    ]
+    for a, b in segments:
+        painter.setPen(QPen(glow, 3.6, Qt.SolidLine, Qt.RoundCap))
+        painter.drawLine(a, b)
+        painter.setPen(QPen(led, 1.6, Qt.SolidLine, Qt.RoundCap))
+        painter.drawLine(a, b)
+    if state == 'moving':
+        t = (roll / (2.0 * math.pi)) % 1.0
+        painter.setPen(QPen(QColor('#ecfeff'), 1.8, Qt.SolidLine, Qt.RoundCap))
+        for a, b in segments:
+            tip = a + (b - a) * t
+            tail = a + (b - a) * max(0.0, t - 0.35)
+            painter.drawLine(tail, tip)
+
+    # 빨간 비상정지 버튼 (앞면 왼쪽, 옆면)
+    painter.setPen(QPen(QColor('#7f1d1d'), 0.6))
+    painter.setBrush(QColor('#ef4444'))
+    painter.drawEllipse(QPointF(-27.5, -12.0), 1.6, 1.6)
+    painter.drawEllipse(QPointF(28 + dx * 0.55, -12.0 + dy * 0.55), 1.3, 1.6)
+
+    # 검은 상판 (몸체보다 살짝 크게 덮는다)
+    slab(-34, -16, 62, 3.6, '#111827', '#1f2937', '#0b0f17', radius=2.6)
+    painter.setPen(QPen(QColor('#4b5563'), 0.8, Qt.SolidLine, Qt.RoundCap))
+    painter.drawLine(QPointF(-31.4, -19.6), QPointF(25.4, -19.6))
+    painter.drawLine(QPointF(25.4, -19.6), QPointF(28 + dx, -19.6 + dy))
+    painter.setPen(Qt.NoPen)
+    painter.setBrush(QColor('#0b0f17'))
+    painter.drawEllipse(QPointF(-3 + dx * 0.5, -19.6 + dy * 0.5), 4.2, 1.6)
+    painter.restore()
 
 
 class RouteProgressWidget(QWidget):
@@ -1096,6 +1315,7 @@ class RouteProgressWidget(QWidget):
         self._shown = 0.0
         self._remaining_text = ''
         self._dash_offset = 0.0
+        self._roll = 0.0
         self._route_key: Optional[Tuple[Any, ...]] = None
         self.setMinimumHeight(72)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
@@ -1140,6 +1360,7 @@ class RouteProgressWidget(QWidget):
             changed = True
         if self._moving:
             self._dash_offset = (self._dash_offset - 0.6) % 16.0
+            self._roll = (self._roll + 0.45) % (2.0 * math.pi)
             changed = True
         if changed:
             self.update()
@@ -1154,11 +1375,13 @@ class RouteProgressWidget(QWidget):
         radius = 11.0
         label_px = 44
         label_min_px = 26
-        label_h = 50.0
-        info_h = 40.0
-        # 로봇 마커 위쪽(15)부터 남은 거리 글자 아래까지를 세로 가운데에 둔다.
-        content_h = 15.0 + radius + 2.0 + label_h + info_h
-        line_y = max(15.0, (rect.height() - content_h) / 2.0 + 15.0)
+        label_h = 46.0
+        info_h = 38.0
+        robot_scale = 1.15
+        robot_h = AMR_ROBOT_H * robot_scale
+        # 로봇 그림 꼭대기부터 남은 거리 글자 아래까지를 세로 가운데에 둔다.
+        content_h = robot_h + radius + 2.0 + label_h + info_h
+        line_y = max(robot_h, (rect.height() - content_h) / 2.0 + robot_h)
         if n == 1:
             xs = [rect.width() / 2.0]
         else:
@@ -1235,32 +1458,42 @@ class RouteProgressWidget(QWidget):
                 painter.drawEllipse(center, radius - 1, radius - 1)
 
             painter.setFont(label_font)
-            painter.setPen(QColor('#ffffff' if i == target else ('#94a3b8' if done else '#64748b')))
+            painter.setPen(QColor(
+                DRIVE_TEXT if i == target else (DRIVE_TEXT_DONE if done else DRIVE_TEXT_PENDING)
+            ))
             text = metrics.elidedText(name, Qt.ElideRight, label_w)
             painter.drawText(
                 QRectF(x - label_w / 2, line_y + radius + 2, label_w, label_h), Qt.AlignCenter, text
             )
 
-        if not self._arrived:
-            # 로봇 마커: 둥근 몸체에 눈 두 개.
-            body = QRectF(robot_x - 17, line_y - 12, 34, 24)
-            glow = QColor(accent)
-            glow.setAlpha(70)
-            painter.setPen(Qt.NoPen)
-            painter.setBrush(glow)
-            painter.drawRoundedRect(body.adjusted(-4, -4, 4, 4), 12, 12)
-            painter.setBrush(accent)
-            painter.drawRoundedRect(body, 9, 9)
-            painter.setBrush(QColor(DRIVE_PANEL))
-            for side in (-1, 1):
-                painter.drawEllipse(QPointF(robot_x + side * 6.5 + 1.5, line_y), 3.2, 4.2)
+        # 로봇: 선 위에 바퀴를 대고 굴러간다. 도착하면 도착 정거장 위에서 웃는다.
+        rx = xs[target] if self._arrived else robot_x
+        bob = -abs(math.sin(self._roll)) * 1.2 if self._moving else 0.0
+        shadow = QColor(DRIVE_SHADOW)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(shadow)
+        painter.drawEllipse(QPointF(rx + 6, line_y + 1), 42 * robot_scale, 5 * robot_scale)
+        if self._moving:
+            # 뒤로 흐르는 속도선
+            trail = QColor(accent)
+            for k, (dy, length) in enumerate(((-22, 16), (-14, 22), (-6, 14))):
+                trail.setAlpha(150 - k * 30)
+                painter.setPen(QPen(trail, 2.5, Qt.SolidLine, Qt.RoundCap))
+                start = rx - 42 * robot_scale - 4 - (self._dash_offset % 8.0)
+                y = line_y + dy * robot_scale
+                painter.drawLine(QPointF(start, y), QPointF(start - length * robot_scale, y))
+        paint_amr_robot(
+            painter, rx, line_y + 2 + bob, robot_scale,
+            roll=self._roll,
+            state='arrived' if self._arrived else ('moving' if self._moving else 'stopped'),
+        )
 
         if self._remaining_text:
             info_font = QFont(self.font())
             info_font.setPixelSize(36)
             info_font.setBold(True)
             painter.setFont(info_font)
-            painter.setPen(QColor('#cbd5e1'))
+            painter.setPen(QColor(DRIVE_TEXT_INFO))
             painter.drawText(
                 QRectF(0, line_y + radius + 2 + label_h, rect.width(), info_h), Qt.AlignCenter,
                 self._remaining_text,
@@ -1347,7 +1580,8 @@ class MapWidget(QWidget):
             # 회색 진하기를 그대로 투명도로 쓰는 색상표 (선 색 #94a3b8)
             image = QImage(bytes(ptr), gray.width(), gray.height(), gray.bytesPerLine(),
                            QImage.Format_Indexed8).copy()
-            image.setColorTable([(i << 24) | 0x94A3B8 for i in range(256)])
+            line_rgb = 0x64748B if HMI_LIGHT_THEME else 0x94A3B8
+            image.setColorTable([(i << 24) | line_rgb for i in range(256)])
             res = float(meta['resolution'])
             ox, oy = float(meta['origin'][0]), float(meta['origin'][1])
             self.layout_image = image
@@ -1378,9 +1612,15 @@ class MapWidget(QWidget):
         buf = np.frombuffer(ptr, dtype=np.uint8).reshape((height, bytes_per_line))
         values = np.ascontiguousarray(buf[:, :width])
 
-        free_color = (0x1e, 0x29, 0x3b)
-        unknown_color = (0x0b, 0x12, 0x20)
-        occupied_color = unknown_color if hide_occupied else (0xe2, 0xe8, 0xf0)
+        if HMI_LIGHT_THEME:
+            free_color = (0xff, 0xff, 0xff)
+            unknown_color = (0xdb, 0xea, 0xf4)
+            wall_color = (0x33, 0x4a, 0x63)
+        else:
+            free_color = (0x1e, 0x29, 0x3b)
+            unknown_color = (0x0b, 0x12, 0x20)
+            wall_color = (0xe2, 0xe8, 0xf0)
+        occupied_color = unknown_color if hide_occupied else wall_color
 
         rgb = np.empty((height, width, 3), dtype=np.uint8)
         rgb[:] = unknown_color
@@ -1564,7 +1804,7 @@ class MapWidget(QWidget):
             return
         self._scaled_map_key = key
         self._scaled_map = QPixmap(max(int(draw_rect.width()), 1), max(int(draw_rect.height()), 1))
-        self._scaled_map.fill(QColor('#0f172a'))
+        self._scaled_map.fill(QColor(themed('#0f172a', '#dbeaf4')))
         if not self.map_image.isNull():
             painter = QPainter(self._scaled_map)
             painter.setRenderHint(QPainter.SmoothPixmapTransform, False)
@@ -1627,11 +1867,11 @@ class MapWidget(QWidget):
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, False)
-        painter.fillRect(self.rect(), QColor('#0b1220'))
+        painter.fillRect(self.rect(), QColor(themed('#0b1220', '#e4f3fc')))
 
         rect = QRectF(self.rect()).adjusted(6, 6, -6, -6)
         if self.map_image.isNull():
-            painter.setPen(QColor('#94a3b8'))
+            painter.setPen(QColor(themed('#94a3b8', '#5a7891')))
             painter.drawText(rect, Qt.AlignCenter, '지도 이미지를 찾을 수 없습니다')
             painter.end()
             return
@@ -1645,7 +1885,7 @@ class MapWidget(QWidget):
             poly = QPolygonF()
             for mx, my in self.scan_points:
                 poly.append(self.world_to_pixel(mx, my, draw_rect))
-            painter.setPen(QPen(QColor(56, 189, 248), 2))
+            painter.setPen(QPen(QColor(themed('#38bdf8', '#0284c7')), 2))
             painter.drawPoints(poly)
 
         painter.setRenderHint(QPainter.Antialiasing, True)
@@ -1654,12 +1894,12 @@ class MapWidget(QWidget):
             route_poly = QPolygonF()
             for mx, my in self.route_points:
                 route_poly.append(self.world_to_pixel(mx, my, draw_rect))
-            painter.setPen(QPen(QColor('#fbbf24'), 4))
+            painter.setPen(QPen(QColor(themed('#fbbf24', '#f59e0b')), 4))
             painter.drawPolyline(route_poly)
 
         # 동그라미와 엣지는 모든 노드를 기존처럼 표시한다.
         node_by_id = {node.get('id'): node for node in self.nodes}
-        painter.setPen(QPen(QColor('#38bdf8'), 3))
+        painter.setPen(QPen(QColor(themed('#38bdf8', '#0ea5e9')), 3))
         for edge in self.edges:
             start = node_by_id.get(edge.get('from_node_id'))
             end = node_by_id.get(edge.get('to_node_id'))
@@ -1689,7 +1929,7 @@ class MapWidget(QWidget):
             painter.drawEllipse(p, radius, radius)
             # 글자(이름)는 1~6번 노드만 표시하고 나머지는 숨긴다.
             if is_map_visible_node(node):
-                painter.setPen(QColor('#f8fafc'))
+                painter.setPen(QColor(themed('#f8fafc', '#0c2d4d')))
                 painter.drawText(p + QPointF(10, -10), node.get('name', ''))
 
         if self.pose:
@@ -1740,16 +1980,16 @@ class MapWidget(QWidget):
         box.moveLeft(min(max(box.left(), clip.left() + 4), clip.right() - w - 4))
         box.moveTop(min(max(box.top(), clip.top() + 4), clip.bottom() - h - 4))
 
-        painter.setPen(QPen(QColor('#3b82f6'), 1.5))
-        painter.setBrush(QColor(15, 23, 41, 240))
+        painter.setPen(QPen(QColor(themed('#3b82f6', '#0ea5e9')), 1.5))
+        painter.setBrush(MAP_TAG_FILL)
         painter.drawRoundedRect(box, 8, 8)
-        painter.setPen(QColor('#94a3b8'))
+        painter.setPen(QColor(themed('#94a3b8', '#5a7891')))
         painter.drawText(QRectF(box.left() + 12, box.top() + 7 + title_h, w - 24, detail_h),
                          Qt.AlignLeft | Qt.AlignVCenter, detail)
         font.setPixelSize(16)
         font.setBold(True)
         painter.setFont(font)
-        painter.setPen(QColor('#dbeafe'))
+        painter.setPen(QColor(MAP_TAG_TEXT))
         painter.drawText(QRectF(box.left() + 12, box.top() + 5, w - 24, title_h),
                          Qt.AlignLeft | Qt.AlignVCenter, title)
 
@@ -1767,10 +2007,10 @@ class MapWidget(QWidget):
         box = QRectF(p.x() + dx, p.y() + dy, w, h)
         box.moveLeft(min(max(box.left(), clip.left() + 2), clip.right() - w - 2))
         box.moveTop(min(max(box.top(), clip.top() + 2), clip.bottom() - h - 2))
-        painter.setPen(QPen(QColor('#3b82f6'), 1.5))
-        painter.setBrush(QColor(15, 23, 41, 230))
+        painter.setPen(QPen(QColor(themed('#3b82f6', '#0ea5e9')), 1.5))
+        painter.setBrush(MAP_TAG_FILL)
         painter.drawRoundedRect(box, 6, 6)
-        painter.setPen(QColor('#dbeafe'))
+        painter.setPen(QColor(MAP_TAG_TEXT))
         painter.drawText(box, Qt.AlignCenter, self.robot_name)
 
 
@@ -2304,7 +2544,7 @@ class AmrHmiWindow(QMainWindow):
             item = QListWidgetItem(text)
             item.setData(Qt.UserRole, (kind, station))
             if kind == 'active':
-                item.setForeground(QColor('#86efac'))
+                item.setForeground(QColor(themed('#86efac', '#15803d')))
                 font = item.font()
                 font.setBold(True)
                 item.setFont(font)
@@ -2408,8 +2648,8 @@ class AmrHmiWindow(QMainWindow):
 
     # ----- 주행 화면 (이동~작업 완료 대기 동안 전체 표시) -------------------
     def _build_drive_page(self) -> QWidget:
-        # 헤더 없이 화면 전체를 같은 높이 4칸으로 쓴다:
-        # 호기/모델명 · 공정 이동(출발 → 도착) · 남은 거리 노선도 · 작업 완료.
+        # 헤더 없이 화면 전체를 쓴다:
+        # 로봇 그림·호기/모델명 · 이동 묶음(출발 → 도착 공정 + 노선도) · 상태 안내 · 작업 완료.
         page = QWidget()
         page.setObjectName('DrivePage')
         layout = QVBoxLayout(page)
@@ -2427,42 +2667,50 @@ class AmrHmiWindow(QMainWindow):
         info_row = QHBoxLayout(info_card)
         info_row.setContentsMargins(10, 2, 10, 2)
         info_row.setSpacing(10)
-        self.drive_robot_label = FitTextLabel(max_px=240, color='#ffffff')
-        self.drive_model_label = FitTextLabel(max_px=240, color='#ffffff')
+        self.drive_robot_label = FitTextLabel(max_px=240, color=DRIVE_TEXT)
+        self.drive_model_label = FitTextLabel(max_px=240, color=DRIVE_TEXT)
         divider = QFrame()
         divider.setObjectName('DriveDivider')
         divider.setFixedWidth(2)
         info_row.addWidget(self.drive_robot_label, stretch=1)
         info_row.addWidget(divider)
         info_row.addWidget(self.drive_model_label, stretch=1)
-        layout.addWidget(info_card, stretch=4)
+        layout.addWidget(info_card, stretch=7)
 
-        # 2) 공정 이동: 출발 공정 → 도착 공정 (공정별 바탕색)
-        process_card = card()
-        process_card.setProperty('target', 'true')
-        process_row = QHBoxLayout(process_card)
-        process_row.setContentsMargins(6, 6, 6, 6)
+        # 2) 이동 묶음: 출발 공정 → 도착 공정(공정별 바탕색) + 남은 거리 노선도
+        travel_card = card()
+        travel_card.setProperty('target', 'true')
+        travel_layout = QVBoxLayout(travel_card)
+        travel_layout.setContentsMargins(6, 6, 6, 2)
+        travel_layout.setSpacing(4)
+        process_row = QHBoxLayout()
         process_row.setSpacing(6)
-        self.drive_from_label = FitTextLabel(max_px=240, color='#ffffff')
-        self.drive_to_label = FitTextLabel(max_px=240, color='#ffffff')
-        arrow = QLabel('➜')
-        arrow.setObjectName('DriveArrow')
-        arrow.setAlignment(Qt.AlignCenter)
-        arrow.setFixedWidth(96)
-        arrow.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Ignored)
+        self.drive_from_label = FitTextLabel(max_px=240, color=DRIVE_TEXT)
+        self.drive_to_label = FitTextLabel(max_px=240, color=DRIVE_TEXT)
+        # 가운데: 화살표 + 그 아래 운반물(예: NON PIN). 운반물이 없으면 화살표만 크게.
+        self.drive_arrow_column = QWidget()
+        self.drive_arrow_column.setFixedWidth(DRIVE_ARROW_W)
+        arrow_layout = QVBoxLayout(self.drive_arrow_column)
+        arrow_layout.setContentsMargins(0, 0, 0, 0)
+        arrow_layout.setSpacing(0)
+        arrow = ArrowWidget(DRIVE_ARROW_COLOR)
+        self.drive_cargo_label = FitTextLabel(max_px=26, color=DRIVE_TEXT)
+        self.drive_cargo_label.setMinimumHeight(20)
+        self.drive_cargo_label.hide()
+        arrow_layout.addWidget(arrow, stretch=3)
+        arrow_layout.addWidget(self.drive_cargo_label, stretch=2)
         process_row.addWidget(self.drive_from_label, stretch=1)
-        process_row.addWidget(arrow)
+        process_row.addWidget(self.drive_arrow_column)
         process_row.addWidget(self.drive_to_label, stretch=1)
-        layout.addWidget(process_card, stretch=5)
-
-        # 3) 남은 거리 노선도
-        route_card = card()
-        route_layout = QVBoxLayout(route_card)
-        route_layout.setContentsMargins(6, 0, 6, 0)
+        travel_layout.addLayout(process_row, stretch=5)
+        travel_divider = QFrame()
+        travel_divider.setObjectName('DriveDivider')
+        travel_divider.setFixedHeight(2)
+        travel_layout.addWidget(travel_divider)
         self.drive_route = RouteProgressWidget()
-        self.drive_route.setMinimumHeight(122)
-        route_layout.addWidget(self.drive_route)
-        layout.addWidget(route_card)
+        self.drive_route.setMinimumHeight(130)
+        travel_layout.addWidget(self.drive_route, stretch=6)
+        layout.addWidget(travel_card, stretch=22)
 
         # 상태 안내(예: 장애물로 멈춤, 도착 — 작업 완료를 눌러 주세요)는 작업 완료 바로 위에 둔다.
         self.drive_state_frame = QFrame()
@@ -2495,10 +2743,15 @@ class AmrHmiWindow(QMainWindow):
         for button in (self.drive_complete_button, self.drive_estop_button, menu_button):
             button.setSizePolicy(button.sizePolicy().horizontalPolicy(), QSizePolicy.Expanding)
         bottom.addWidget(self.drive_complete_button, stretch=1)
-        bottom.addWidget(self.drive_estop_button)
         bottom.addWidget(menu_button)
-        layout.addLayout(bottom, stretch=5)
+        bottom.addWidget(self.drive_estop_button)
+        layout.addLayout(bottom, stretch=8)
         return page
+
+    def _drive_process_key(self, name: Optional[str]) -> str:
+        """운반물 표 조회용 공정 이름(소문자, 예: '사출 out'). 공정이 없으면 ''."""
+        node = self._node_by_name(name)
+        return str((node or {}).get('process', '') or '').strip().lower()
 
     def _drive_process_text(self, name: Optional[str]) -> str:
         """노드의 공정(예: 사출 OUT). 공정이 없으면 노드 이름을 그대로 쓴다."""
@@ -2621,6 +2874,14 @@ class AmrHmiWindow(QMainWindow):
                 text = self._drive_process_text(name)
                 label.setText(text)
                 label.setBackground(drive_process_color(text))
+            cargo = DRIVE_CARGO_LABELS.get(
+                (self._drive_process_key(self._drive_from), self._drive_process_key(self._drive_to)),
+                '',
+            )
+            self.drive_cargo_label.setText(cargo)
+            if self.drive_cargo_label.isVisible() != bool(cargo):
+                self.drive_cargo_label.setVisible(bool(cargo))
+                self.drive_arrow_column.setFixedWidth(DRIVE_CARGO_W if cargo else DRIVE_ARROW_W)
             mission = self.ros_node.call_info.get('mission')
             self.drive_robot_label.setText(robot_display_name() or '-')
             model = self._sequence_models.get(str(mission), '') if mission else ''
@@ -4000,7 +4261,7 @@ class AmrHmiWindow(QMainWindow):
         # Touch-first theme: interactive elements are visually distinct from
         # static cards (lighter fill + thick border), all touch targets are
         # large, and every press gives a strong color-inversion feedback.
-        self.setStyleSheet("""
+        css = """
             QWidget {
                 background: #0b1220;
                 color: #cbd5e1;
@@ -4410,12 +4671,6 @@ class AmrHmiWindow(QMainWindow):
                 background: #334155;
                 border: none;
             }
-            QLabel#DriveArrow {
-                background: transparent;
-                color: #60a5fa;
-                font-size: 72px;
-                font-weight: 800;
-            }
             QFrame#DriveState {
                 background: #0f1729;
                 border: 2px solid #1f2a44;
@@ -4618,7 +4873,8 @@ class AmrHmiWindow(QMainWindow):
             QScrollBar::handle:vertical:hover { background: #3f5a8a; }
             QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
             QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
-        """)
+        """
+        self.setStyleSheet(light_stylesheet(css) if HMI_LIGHT_THEME else css)
 
     # ------------------------------------------------------------------
     # Graph load / save
