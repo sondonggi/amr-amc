@@ -459,4 +459,16 @@ def generate_launch_description():
             name="simple_nav2_navigation",
             output="both",
         ),
+
+        # ===== Fleet status (MQTT) =====
+        # 노드/엣지는 바뀔 때마다 hero/robot/<id>/graph, 위치/목적지/계획 경로는
+        # 5초마다 hero/robot/<id>/status 로 발행. id 는 ~/.hero/robot_name(AMR#1) 기준.
+        Node(
+            package="hero",
+            executable="amr_mqtt_bridge.py",
+            name="amr_mqtt_bridge",
+            output="both",
+            respawn=True,
+            respawn_delay=5.0,
+        ),
     ])

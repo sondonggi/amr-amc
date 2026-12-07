@@ -27,6 +27,7 @@ Publishes:
   /navigation_message  (std_msgs/String)  human-readable status / error
   /navigation_resume_pending (std_msgs/Bool, latched) 이어서 출발 대기 여부
   /route_path          (nav_msgs/Path)    active taught route (for HMI/RViz)
+  /route_nodes         (std_msgs/String, latched) planned node names as JSON list ([] when idle)
 """
 
 from __future__ import annotations
@@ -278,6 +279,7 @@ class LocalNavBridge(Node):
         self.current_goal_pub = self.create_publisher(String, "current_goal", 10)
         self.message_pub = self.create_publisher(String, "navigation_message", 10)
         self.route_path_pub = self.create_publisher(Path, "route_path", _latched_qos())
+        self.route_nodes_pub = self.create_publisher(String, "route_nodes", _latched_qos())
         self.speed_limit_pub = self.create_publisher(SpeedLimit, "speed_limit", _latched_qos())
         self.robot_work_required_pub = self.create_publisher(
             Bool, "robot_arm/work_required", _latched_qos()
@@ -422,6 +424,9 @@ class LocalNavBridge(Node):
         goal_msg = String()
         goal_msg.data = self._active_goal_name if state == "navigating" else ""
         self.current_goal_pub.publish(goal_msg)
+
+        if state != "navigating":
+            self._publish_route_nodes([])
 
         if message:
             msg = String()
@@ -1460,6 +1465,9 @@ class LocalNavBridge(Node):
             msg.header.stamp = self.get_clock().now().to_msg()
         self.route_path_pub.publish(msg)
 
+    def _publish_route_nodes(self, nodes: List[GraphNode]) -> None:
+        self.route_nodes_pub.publish(String(data=json.dumps([n.name for n in nodes])))
+
     @staticmethod
     def _parse_goal_name(raw: str) -> Tuple[str, bool]:
         name = (raw or "").strip()
@@ -1806,6 +1814,7 @@ class LocalNavBridge(Node):
             )
             return
 
+        self._publish_route_nodes(waypoints)
         self._route_interrupted = True
         self._nav_thread = threading.Thread(
             target=self._run_route_thread,

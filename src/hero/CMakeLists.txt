@@ -51,6 +51,8 @@ install(PROGRAMS
   scripts/setup_glim_config.sh
   scripts/scripts/front_obstacle_stop.py
   scripts/scripts/navi.py
+  scripts/scripts/amr_mqtt_bridge.py
+  scripts/scripts/publish_graph_mqtt.py
   scripts/scripts/localization_recovery.py
   scripts/scripts/lost_data_recorder.py
   DESTINATION lib/${PROJECT_NAME}

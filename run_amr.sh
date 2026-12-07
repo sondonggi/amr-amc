@@ -44,6 +44,7 @@ cleanup_stale_amr_processes() {
     "waypoint_follower"
     "velocity_smoother"
     "navi.py"
+    "amr_mqtt_bridge.py"
     "bell_call"
     "bell_driver"
     "call_manager"
