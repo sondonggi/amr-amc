@@ -15,6 +15,8 @@ source_if_exists() {
 
 source_if_exists /opt/ros/humble/setup.bash
 source_if_exists "$WORKSPACE_DIR/install/setup.bash"
+source "$WORKSPACE_DIR/scripts/hero_ros_env.sh"
+hero_configure_ros_domain
 
 configure_hmi_display() {
   if [[ -n "${DISPLAY:-}" || -n "${QT_QPA_PLATFORM:-}" ]]; then

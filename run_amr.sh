@@ -14,6 +14,7 @@ source_if_exists() {
 
 source_if_exists /opt/ros/humble/setup.bash
 source_if_exists "$WORKSPACE_DIR/install/setup.bash"
+source "$WORKSPACE_DIR/scripts/hero_ros_env.sh"
 
 cleanup_stale_amr_processes() {
   if [[ "${HERO_SKIP_STALE_CLEANUP:-}" =~ ^(1|true|yes|on)$ ]]; then
@@ -186,6 +187,7 @@ configure_dds_transport() {
   fi
 }
 
+hero_configure_ros_domain
 configure_hmi_display
 apply_jetson_performance
 wait_for_time_sync

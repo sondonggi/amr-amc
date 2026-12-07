@@ -213,6 +213,14 @@ EOF
   log "Added AMR workspace setup + aliases (md, tele, amr, cw, cb) to ~/.bashrc."
 fi
 
+if ! grep -q "hero_ros_env.sh" "$HOME/.bashrc" 2>/dev/null; then
+  cat >> "$HOME/.bashrc" <<EOF
+# 호기별 ROS_DOMAIN_ID (run_amr.sh 와 같은 값). ~/.hero/robot_name 기준.
+[ -f $WORKSPACE_DIR/scripts/hero_ros_env.sh ] && source $WORKSPACE_DIR/scripts/hero_ros_env.sh && hero_configure_ros_domain quiet
+EOF
+  log "Added per-robot ROS_DOMAIN_ID to ~/.bashrc."
+fi
+
 # ---------------------------------------------------------------------------
 # 2. System + ROS package dependencies.
 # ---------------------------------------------------------------------------

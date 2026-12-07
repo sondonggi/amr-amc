@@ -45,6 +45,8 @@ ros_source() {
   set +u
   source /opt/ros/humble/setup.bash
   source "$WS/install/setup.bash" 2>/dev/null
+  source "$WS/scripts/hero_ros_env.sh"
+  hero_configure_ros_domain
 }
 
 confirm() {
