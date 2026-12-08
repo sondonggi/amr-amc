@@ -8,6 +8,7 @@ Subscribes:
   /emergency_stop   (std_msgs/Bool, latched) HMI 비상정지
   /io/estop_engaged (std_msgs/Bool, latched) 물리 비상정지 버튼
   /localization_lost (std_msgs/Bool, latched) 위치 상실
+  /call_status      (std_msgs/String, latched) call_manager 호출 현황
   TF map -> base_link                  현재 위치
   local_graph.json                     파일 변경 감시
 
@@ -26,6 +27,11 @@ Publishes (MQTT):
   from  : 미션 중(주행/실패)이면 출발 노드, 아니면 마지막 도착 노드(없으면 "")
   to    : 미션 중이면 목적지, 아니면 ""
   path  : 미션 중이면 출발 시 계산한 전체 경로, 아니면 []
+
+  hero/robot/<robot_id>/call    (retain) 호출 현황이 바뀔 때마다
+  {"amrId": "1", "ts": "...", "event": {"type", "callId", "station"} | null,
+   "calls": [{"order", "callId", "station", "steps", "stepIndex"}]}
+  (event/calls 규칙은 bell_call/call_manager_node.py 참고)
 
 Parameters:
   robot_id          (기본: HERO_ROBOT_ID > ~/.hero/robot_name 의 숫자 > 1)
@@ -63,6 +69,8 @@ NTP_EPOCH_OFFSET = 2208988800
 KST = timezone(timedelta(hours=9))
 MISSION_STATES = ("navigating", "failed")
 FAULT_TOPICS = ("emergency_stop", "io/estop_engaged", "/localization_lost")
+# 재시작 직후 latched 이력으로 받은 옛 호출 현황은 이 시간 안에 새 소식이 없을 때 최신 것만 보낸다.
+CALL_REPLAY_SETTLE_SEC = 1.0
 
 
 def sntp_offset(host: str, port: int = 123, timeout: float = 2.0):
@@ -111,6 +119,7 @@ class AmrMqttBridge(Node):
         self.time_server_port = int(self.get_parameter("time_server_port").value)
         self.time_sync_sec = float(self.get_parameter("time_sync_sec").value)
         self.status_topic = f"hero/robot/{self.robot_id}/status"
+        self.call_topic = f"hero/robot/{self.robot_id}/call"
         self.graph_topic = graph_topic(self.robot_id)
         self.graph_path = resolve_graph_path()
 
@@ -129,6 +138,11 @@ class AmrMqttBridge(Node):
         self._graph_payload = None
         self._graph_sent = None
 
+        self._started_at = time.time()
+        self._call_last = None          # 마지막으로 보낸 {"event", "calls"}
+        self._call_replayed = None
+        self._call_live = False
+
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
 
@@ -140,6 +154,13 @@ class AmrMqttBridge(Node):
                 Bool, topic, lambda msg, t=topic: self._faults.__setitem__(t, bool(msg.data)),
                 _latched_qos(),
             )
+        # completed 뒤 requested·started 가 연달아 오므로 깊이를 넉넉히 둔다.
+        self.create_subscription(
+            String, "call_status", self._on_call_status,
+            QoSProfile(depth=10, reliability=QoSReliabilityPolicy.RELIABLE,
+                       durability=QoSDurabilityPolicy.TRANSIENT_LOCAL),
+        )
+        self._call_settle_timer = self.create_timer(CALL_REPLAY_SETTLE_SEC, self._flush_call_replay)
 
         self.mqtt = make_mqtt_client(f"hero_amr_{self.robot_id}")
         self.mqtt.on_connect = self._on_connect
@@ -153,7 +174,7 @@ class AmrMqttBridge(Node):
         threading.Thread(target=self._time_sync_loop, daemon=True).start()
         self.get_logger().info(
             f"MQTT {host}:{port} amrid={self.robot_id} graph={self.graph_path} "
-            f"topics={self.graph_topic}, {self.status_topic} (status {period:.1f}s) "
+            f"topics={self.graph_topic}, {self.status_topic} (status {period:.1f}s), {self.call_topic} "
             f"time_server={self.time_server}:{self.time_server_port}"
         )
 
@@ -184,6 +205,8 @@ class AmrMqttBridge(Node):
             self.get_logger().info("MQTT 연결됨")
             # 브로커 재시작 등으로 retain 이 사라졌을 수 있어 연결될 때마다 다시 보낸다.
             self._graph_sent = None
+            if self._call_last is not None:
+                self._publish_call(self._call_last)
         else:
             self.get_logger().warn(f"MQTT 연결 실패: {reason_code}")
 
@@ -224,6 +247,34 @@ class AmrMqttBridge(Node):
             self._mission_path = route
             self._mission_from = route[0]
             self._mission_to = route[-1]
+
+    def _on_call_status(self, msg: String) -> None:
+        try:
+            data = json.loads(msg.data)
+            core = {"event": data.get("event"), "calls": list(data.get("calls") or [])}
+            stamp = float(data.get("stamp", 0.0))
+        except (ValueError, TypeError, AttributeError):
+            self.get_logger().warn(f"call_status 파싱 실패: {msg.data!r}")
+            return
+        if stamp < self._started_at and not self._call_live:
+            self._call_replayed = core
+            return
+        self._call_live = True
+        self._publish_call(core)
+
+    def _flush_call_replay(self) -> None:
+        self._call_settle_timer.cancel()
+        if not self._call_live and self._call_replayed is not None:
+            self._publish_call(self._call_replayed)
+        self._call_replayed = None
+
+    def _publish_call(self, core: dict) -> None:
+        self._call_last = core
+        if not self.mqtt.is_connected():
+            self.get_logger().warn("MQTT 미연결, 호출 현황은 연결되면 보냄", throttle_duration_sec=30.0)
+            return
+        payload = {"amrId": str(self.robot_id), "ts": self._server_time_iso(), **core}
+        self.mqtt.publish(self.call_topic, json.dumps(payload, ensure_ascii=False), qos=1, retain=True)
 
     def _check_graph(self) -> None:
         try:

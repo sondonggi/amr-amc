@@ -24,15 +24,28 @@ call_manager_node
   /goal_node         (std_msgs/String)  navi.py 로 목적지 이름
   /navigation_cancel (std_msgs/Empty)   현재 이동 취소
   /call_queue        (std_msgs/String)  현재 상태/서빙/대기열 (JSON, HMI 표시용)
+  /call_status       (std_msgs/String, latched) 바뀔 때마다. amr_mqtt_bridge 가
+                     hero/robot/<amrId>/call 로 전달한다.
+    {"event": {"type", "callId", "station"} | null,
+     "calls": [{"order", "callId", "station", "steps", "stepIndex"}]}
+    calls : 처리 중인 미션(order 0) + 대기열 순서. station = steps[0],
+            stepIndex 는 출발 전이면 null.
+    event : 항상 calls[0] 의 마지막 변화(requested|started|arrived|stepDone|held).
+            completed/canceled 는 끝난 호출이라 calls 에 없고, 바로 뒤에 새 calls[0]
+            의 requested 또는 null 을 한 번 더 발행한다.
 """
 # 좁은 구역 설정은 HMI 목적지 편집에서 노드를 ON(진입)/OFF(해제)로 지정하고
 # 정지거리·해제거리·전방각도를 입력한다. 실제 전환/유지는 navi.py 가 담당한다.
 #
 import json
 import os
+import re
+import time
+from datetime import datetime, timedelta, timezone
 
 import rclpy
 from rclpy.node import Node
+from rclpy.qos import QoSDurabilityPolicy, QoSProfile, QoSReliabilityPolicy
 from std_msgs.msg import Bool, Empty, String
 
 try:
@@ -49,6 +62,24 @@ SLOW_GOAL_PREFIX = "slow@"
 # navi.py 는 로봇 작업 중이거나 취소 직후에 받은 goal 을 상태 발행 없이 버린다.
 # 이 시간 안에 응답이 없으면 같은 goal 을 다시 보낸다.
 GOAL_ACK_TIMEOUT_SEC = 5.0
+
+KST = timezone(timedelta(hours=9))
+TERMINAL_EVENTS = ("completed", "canceled")
+
+
+def _robot_number() -> str:
+    """HERO_ROBOT_ID > 호기 이름(HERO_ROBOT_NAME 또는 ~/.hero/robot_name, 예: AMR#2)의 숫자 > 1"""
+    if os.environ.get("HERO_ROBOT_ID", "").strip().isdigit():
+        return str(int(os.environ["HERO_ROBOT_ID"]))
+    name = os.environ.get("HERO_ROBOT_NAME", "")
+    if not name:
+        try:
+            with open(os.path.expanduser("~/.hero/robot_name"), encoding="utf-8") as f:
+                name = f.read()
+        except OSError:
+            name = ""
+    digits = re.findall(r"\d+", name)
+    return str(int(digits[0])) if digits else "1"
 
 
 def _dispatch_settings_path() -> str:
@@ -105,9 +136,20 @@ class CallManagerNode(Node):
         self._seq_index = -1            # 현재 스텝 인덱스
         self._load_sequences()
 
+        self._robot_no = _robot_number()
+        self._call_ids = {}             # 스테이션(미션/대기) -> callId
+        self._call_event = None         # calls[0] 의 마지막 변화
+        self._terminal_event = None     # 발행 대기 중인 completed/canceled
+        self._call_status_sent = None
+
         self.goal_pub = self.create_publisher(String, "goal_node", 10)
         self.nav_cancel_pub = self.create_publisher(Empty, "navigation_cancel", 10)
         self.queue_pub = self.create_publisher(String, "call_queue", 10)
+        self.call_status_pub = self.create_publisher(
+            String, "call_status",
+            QoSProfile(depth=10, reliability=QoSReliabilityPolicy.RELIABLE,
+                       durability=QoSDurabilityPolicy.TRANSIENT_LOCAL),
+        )
 
         self.create_subscription(String, "bell_event", self._on_bell_event, 10)
         self.create_subscription(String, "navigation_state", self._on_nav_state, 10)
@@ -160,6 +202,8 @@ class CallManagerNode(Node):
     def _on_call_cancel(self, msg: String):
         station = (msg.data or "").strip()
         if station == "all":
+            if self._mission is None and self.queue:
+                self._remove_from_queue(self.queue[0])
             self.queue.clear()
             self._hold_after_fail = False
             if self.state in (ST_NAVIGATING, ST_SERVING, ST_RETURNING):
@@ -241,6 +285,8 @@ class CallManagerNode(Node):
                 else:
                     self.state = ST_SERVING
                     self._serve_started = self._now()
+                    if self._mission is not None:
+                        self._set_call_event("arrived", self._mission, self._seq_steps)
                     self.get_logger().info(f"도착: '{self.current}' — 완료 대기중")
                     self._publish_queue()
             elif self.state == ST_RETURNING:
@@ -259,6 +305,8 @@ class CallManagerNode(Node):
             self._external_move = False
             if self.state in (ST_NAVIGATING, ST_RETURNING, ST_SERVING):
                 self.get_logger().warn(f"이동 취소 — 미션 '{self._mission}' 폐기")
+                if self._mission is not None:
+                    self._set_call_event("canceled", self._mission, self._seq_steps)
                 self._clear_mission()
                 self.current = None
                 self.state = ST_IDLE
@@ -271,6 +319,8 @@ class CallManagerNode(Node):
                 m = self._mission
                 if m and m not in self.queue:
                     self.queue.insert(0, m)
+                if m:
+                    self._set_call_event("held", m, self._seq_steps)
             if self.state in (ST_NAVIGATING, ST_RETURNING, ST_SERVING):
                 self.get_logger().warn("비상정지 — 미션 보류, 해제 시 재개")
                 self._clear_mission()
@@ -360,6 +410,7 @@ class CallManagerNode(Node):
         self.get_logger().info(
             f"미션 시작 '{station}': {' -> '.join(self._seq_steps)}"
         )
+        self._set_call_event("started", station, self._seq_steps)
         self._send_step()
 
     def _send_step(self):
@@ -386,12 +437,17 @@ class CallManagerNode(Node):
             return                              # 이미 처리 중
         if station in self.queue:
             return                              # 이미 대기 중(중복)
+        self._call_ids[station] = self._new_call_id(self._resolve_steps(station)[0])
         self.queue.append(station)
         self.get_logger().info(f"호출 추가: '{station}'  대기열={self.queue}")
         self._publish_queue()
 
     def _remove_from_queue(self, station: str):
         if station in self.queue:
+            # event 가 가리키던 calls[0](보류·출발 대기)을 지우면 그 호출의 취소로 알린다.
+            ev = self._call_event
+            if ev and ev["callId"] == self._call_ids.get(station):
+                self._set_call_event("canceled", station, self._resolve_steps(station))
             self.queue.remove(station)
             self._publish_queue()
 
@@ -445,6 +501,8 @@ class CallManagerNode(Node):
             f"이동 실패 '{self.current}' — 미션 보류, 리셋 전까지 다음 호출 금지"
         )
         failed_mission = self._mission
+        if failed_mission is not None:
+            self._set_call_event("held", failed_mission, self._seq_steps)
         self._clear_mission()
         self.current = None
         self.state = ST_IDLE
@@ -458,9 +516,12 @@ class CallManagerNode(Node):
         self.get_logger().info(f"스텝 완료 '{self.current}' ({reason})")
         if self._mission is not None and self._seq_index + 1 < len(self._seq_steps):
             self._seq_index += 1
+            self._set_call_event("stepDone", self._mission, self._seq_steps)
             self._send_step()                   # 다음 경유점으로 (NAVIGATING)
             return
         finished = self._mission
+        if finished is not None:
+            self._set_call_event("completed", finished, self._seq_steps)
         self._clear_mission()
         self.current = None
         self.state = ST_IDLE
@@ -471,6 +532,8 @@ class CallManagerNode(Node):
 
     def _cancel_current(self):
         self.nav_cancel_pub.publish(Empty())
+        if self._mission is not None:
+            self._set_call_event("canceled", self._mission, self._seq_steps)
         self._clear_mission()
         self.current = None
         self.state = ST_IDLE
@@ -514,6 +577,84 @@ class CallManagerNode(Node):
             "can_dispatch": self._can_dispatch(),
         }, ensure_ascii=False)
         self.queue_pub.publish(msg)
+        self._publish_call_status()
+
+    # ------------------------------------------------------------------
+    # 호출 현황(/call_status)
+    # ------------------------------------------------------------------
+    def _new_call_id(self, first_step: str) -> str:
+        base = f"{self._robot_no}-{datetime.now(KST):%Y%m%d%H%M%S}-{first_step}"
+        call_id, n = base, 2
+        while call_id in self._call_ids.values():
+            call_id, n = f"{base}-{n}", n + 1
+        return call_id
+
+    def _call_id(self, station: str) -> str:
+        if station not in self._call_ids:
+            self._call_ids[station] = self._new_call_id(self._resolve_steps(station)[0])
+        return self._call_ids[station]
+
+    def _set_call_event(self, etype: str, station: str, steps):
+        event = {
+            "type": etype,
+            "callId": self._call_id(station),
+            "station": steps[0] if steps else station,
+        }
+        if etype in TERMINAL_EVENTS:
+            self._terminal_event = event
+        else:
+            self._call_event = event
+
+    def _build_calls(self):
+        calls = []
+        if self._mission is not None and self._seq_steps:
+            calls.append({
+                "callId": self._call_id(self._mission),
+                "station": self._seq_steps[0],
+                "steps": list(self._seq_steps),
+                "stepIndex": self._seq_index,
+            })
+        for station in self.queue:
+            steps = self._resolve_steps(station)
+            calls.append({
+                "callId": self._call_id(station),
+                "station": steps[0],
+                "steps": steps,
+                "stepIndex": None,
+            })
+        for order, call in enumerate(calls):
+            call["order"] = order
+        return [
+            {k: c[k] for k in ("order", "callId", "station", "steps", "stepIndex")}
+            for c in calls
+        ]
+
+    def _publish_call_status(self):
+        calls = self._build_calls()
+        live = {self._mission, *self.queue}
+        self._call_ids = {s: cid for s, cid in self._call_ids.items() if s in live}
+
+        if self._terminal_event is not None:
+            self._send_call_status(self._terminal_event, calls)
+            self._terminal_event = None
+
+        head = calls[0] if calls else None
+        ev = self._call_event
+        if head is None:
+            ev = None
+        elif ev is None or ev["callId"] != head["callId"]:
+            ev = {"type": "requested", "callId": head["callId"], "station": head["station"]}
+        self._call_event = ev
+        self._send_call_status(ev, calls)
+
+    def _send_call_status(self, event, calls):
+        data = json.dumps({"event": event, "calls": calls}, ensure_ascii=False)
+        if data == self._call_status_sent:
+            return
+        self._call_status_sent = data
+        # stamp(벽시계): 브리지가 재시작 때 latched 이력으로 되살아난 옛 이벤트를 거른다.
+        self.call_status_pub.publish(String(data=json.dumps(
+            {"stamp": time.time(), "event": event, "calls": calls}, ensure_ascii=False)))
 
     def _load_auto_dispatch(self, default: bool) -> bool:
         try:
