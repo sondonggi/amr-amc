@@ -12,7 +12,7 @@
 #   4. Serial      : /dev/ttymotor udev rule + dialout group, remove brltty
 #   5. Network     : host NIC 192.168.1.5/24; lidar found by Livox discovery
 #                    (IP + model), IP written to MID360_config.json
-#   6. Build       : wipe build/install copied from another robot, colcon build
+#   6. Build       : Livox ROS2 package.xml, wipe stale build/install, colcon build
 #   7. Launcher    : desktop icon for run_amr.sh
 #   8. Verify      : PASS/WARN/FAIL checklist, then motor-direction test steps
 #
@@ -108,6 +108,19 @@ source_ros() {
   source "/opt/ros/${ROS_DISTRO}/setup.bash"
 }
 
+# Livox ships package_ROS1.xml / package_ROS2.xml and gitignores package.xml.
+# rosdep and colcon only see the package once package.xml exists, so a fresh
+# copy fails livox_ros_driver2 (and fast_lio's rosdep key) without this step.
+# Always refresh from the ROS2 manifest so a leftover ROS1 copy cannot stick.
+prepare_livox_ros2() {
+  local src="$WORKSPACE_DIR/src/livox_ros_driver2"
+  if [[ ! -s "$src/package_ROS2.xml" ]]; then
+    err "Missing Livox ROS2 manifest: $src/package_ROS2.xml"
+    exit 1
+  fi
+  cp -f "$src/package_ROS2.xml" "$src/package.xml"
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --motor-serial) MOTOR_SERIAL="${2:-}"; shift 2 ;;
@@ -143,6 +156,7 @@ required_files=(
   scripts/livox_discover.py
   src/hero/package.xml
   src/hero/launch/hrs_robot.launch.py
+  src/livox_ros_driver2/package_ROS2.xml
   src/hero/maps/map/scans.pcd
   src/hero/maps/map/my_map.yaml
   src/amr_hmi/amr_hmi/main.py
@@ -190,6 +204,12 @@ else
   log "ROS 2 ${ROS_DISTRO} already installed."
 fi
 source_ros
+prepare_livox_ros2
+log "Prepared livox_ros_driver2/package.xml from package_ROS2.xml."
+
+# Same flags as Livox's build.sh: ROS2 branch + Humble typesupport linking.
+COLCON_CMAKE_ARGS=(-DCMAKE_BUILD_TYPE=Release -DROS_EDITION=ROS2 -DHUMBLE_ROS="${ROS_DISTRO}")
+CB_ALIAS="alias cb='cd $WORKSPACE_DIR && cp -f src/livox_ros_driver2/package_ROS2.xml src/livox_ros_driver2/package.xml && colcon build --symlink-install --packages-skip glim glim_ext glim_ros --cmake-args ${COLCON_CMAKE_ARGS[*]} && source install/setup.bash'"
 
 if ! grep -q "/opt/ros/${ROS_DISTRO}/setup.bash" "$HOME/.bashrc" 2>/dev/null; then
   echo "source /opt/ros/${ROS_DISTRO}/setup.bash" >> "$HOME/.bashrc"
@@ -208,9 +228,25 @@ alias md='ros2 launch md md_robot_node.launch.xml'           # 모터 드라이�
 alias tele='python3 ~/amr_ws/src/hero/scripts/teleop_keyboard.py'  # 키보드 조종, 선속도 최대 1.0 m/s
 alias amr='cd $WORKSPACE_DIR && ./run_amr.sh'
 alias cw='cd $WORKSPACE_DIR'
-alias cb='cd $WORKSPACE_DIR && colcon build --symlink-install --packages-skip glim glim_ext glim_ros && source install/setup.bash'
+$CB_ALIAS
 EOF
   log "Added AMR workspace setup + aliases (md, tele, amr, cw, cb) to ~/.bashrc."
+elif grep -q '^alias cb=' "$HOME/.bashrc" \
+     && ! grep -q '^alias cb=.*package_ROS2.xml' "$HOME/.bashrc"; then
+  python3 - "$HOME/.bashrc" "$CB_ALIAS" <<'PY'
+import pathlib, sys
+path, alias = sys.argv[1], sys.argv[2]
+file = pathlib.Path(path)
+lines = file.read_text().splitlines(keepends=True)
+out = []
+for line in lines:
+    if line.startswith("alias cb="):
+        out.append(alias + ("\n" if line.endswith("\n") else ""))
+    else:
+        out.append(line)
+file.write_text("".join(out))
+PY
+  log "Updated cb alias so Livox package.xml is prepared before colcon."
 fi
 
 if ! grep -q "hero_ros_env.sh" "$HOME/.bashrc" 2>/dev/null; then
@@ -459,10 +495,12 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
     rm -rf build install log
   fi
 
+  prepare_livox_ros2
   log "Building workspace (colcon) ..."
   # glim* needs CUDA and a non-symlink build: built by setup_mapping.sh.
+  # -DROS_EDITION=ROS2 -DHUMBLE_ROS selects the Livox Humble code path.
   colcon build --symlink-install --packages-skip glim glim_ext glim_ros \
-    --cmake-args -DCMAKE_BUILD_TYPE=Release
+    --cmake-args "${COLCON_CMAKE_ARGS[@]}"
   log "Build complete."
 else
   log "Skipping build (--skip-build)."
