@@ -12,6 +12,10 @@
 # 환경변수(선택):
 #   GLIM_CONFIG (기본 ~/glim_config), GLIM_DUMP(기본 출력 PCD 옆 glim_dump)
 #   MIN_SUBMAPS / MIN_PATH / MIN_POINTS : QA 합격 기준(공간 크기에 맞게)
+#   후처리 (./map.sh build 가 켠다. map_add.sh 는 자체 후처리가 있어 끈 채로 쓴다)
+#     FOV_DEG=180  라이다 정면 이 각도만 쌓는다 (기본 360)
+#     CLEAN=1      매핑 경로 위 잔상 제거 + 높이 Z_MIN~Z_MAX 밖 제거 (기본 0)
+#     OPTIMIZE=1   재방문 정합으로 궤적을 다시 최적화 (기본 0)
 set -euo pipefail
 
 BAG="${1:?사용: glim_offline_map.sh <bag_경로> [출력_pcd]}"
@@ -31,6 +35,12 @@ MIN_PATH="${MIN_PATH:-10}"
 MIN_POINTS="${MIN_POINTS:-1000}"
 # densify 결과(최종 맵)가 이 점수 미만이면 실패 처리(희박맵 차단).
 MIN_MAP_POINTS="${MIN_MAP_POINTS:-100000}"
+FOV_DEG="${FOV_DEG:-360}"
+CLEAN="${CLEAN:-0}"
+OPTIMIZE="${OPTIMIZE:-0}"
+# hrs_robot.launch.py 의 map_z_min/map_z_max 와 같은 범위(위치 인식이 실제로 쓰는 높이)
+Z_MIN="${Z_MIN:--0.2}"
+Z_MAX="${Z_MAX:-3.5}"
 
 SCRIPTS="$WS/src/hero/scripts"
 
@@ -91,10 +101,33 @@ if ! python3 "$SCRIPTS/check_glim_map.py" "$DUMP" \
   exit 1
 fi
 
+TRAJ="$DUMP/traj_lidar.txt"
+if [ "$OPTIMIZE" = 1 ]; then
+  echo "==> [3.5/5] 궤적 최적화 (같은 곳을 다시 지난 스캔끼리 맞춰 벽 두 겹을 줄임)"
+  python3 "$SCRIPTS/map_align_bag.py" "$BAG" "$TRAJ" none "$DUMP/optimize"
+  python3 "$SCRIPTS/map_posegraph.py" "$DUMP/optimize" "$TRAJ" "$DUMP/traj_opt.txt" \
+    --rounds 3 --loop-every 3
+  TRAJ="$DUMP/traj_opt.txt"
+  # 맵과 같은 좌표의 궤적을 남긴다 (GLIM 원본은 $DUMP/traj_lidar.txt)
+  cp -f "$TRAJ" "$OUT_DIR/traj_lidar.txt"
+fi
+
 echo "==> [4/5] 고밀도 맵 생성 (GLIM 최적궤적 + bag 원본스캔 deskew 누적) -> $OUT_PCD"
 # GLIM 서브맵 덤프는 좁은 실내에서 너무 희박(서브맵 1개·수천점)하므로,
 # 정확한 GLIM 궤적에 bag 의 원본 조밀스캔(~2만점/프레임)을 다시 누적한다.
-python3 "$SCRIPTS/glim_traj_densify.py" "$BAG" "$DUMP" "$OUT_PCD" --voxel "$VOXEL"
+RAW_PCD="$OUT_PCD"
+[ "$CLEAN" = 1 ] && RAW_PCD="$DUMP/scans_raw.pcd"
+python3 "$SCRIPTS/glim_traj_densify.py" "$BAG" "$DUMP" "$RAW_PCD" --voxel "$VOXEL" \
+  --fov-deg "$FOV_DEG" --traj "$(basename "$TRAJ")"
+
+if [ "$CLEAN" = 1 ]; then
+  echo "==> [4.5/5] 후처리: 경로 위 잔상 제거 + 높이 ${Z_MIN}~${Z_MAX} m 만 남김"
+  # 지운 점은 $DUMP/scans_clean_removed.ply 로 남는다 (CloudCompare 확인용)
+  python3 "$SCRIPTS/map_clear_path.py" "$RAW_PCD" "$DUMP/scans_clean.pcd" --traj "$TRAJ"
+  python3 "$SCRIPTS/pcd_ply_convert.py" "$DUMP/scans_clean.pcd" "$OUT_PCD" \
+    --zmin="$Z_MIN" --zmax="$Z_MAX"
+  rm -f "$DUMP/scans_clean.pcd"
+fi
 
 # 최종 맵 밀도 검증
 MAP_PTS=$(python3 - "$OUT_PCD" <<'PY'

@@ -10,6 +10,9 @@ GLIM 궤적은 짧은 구간에선 정확하지만 긴 복도 등에서 수 m �
   기존 맵     map_align_bag 이 채택한 기존 맵 정합 결과 (절대 위치)
   재방문      다른 시각에 같은 곳을 지난 키프레임끼리 스캔 정합 (새 구역 밀림 보정)
 
+기존 맵 정합이 하나도 없으면(첫 맵핑, map_align_bag.py 에 ref_map=none) 첫 키프레임을
+GLIM 자세에 고정하고 연속 이동 + 재방문만으로 푼다. 맵 원점(출발 자세)은 그대로다.
+
 결과 궤적(TUM)을 glim_traj_densify.py --traj 로 넘기면 일관된 점군이 나온다.
 
 사용법:
@@ -211,6 +214,11 @@ def main():
         print(f'  기존 맵 정합 중 기준점 결과와 일치 {len(keep):,}개 사용, {len(icp_prior) - len(keep):,}개 버림')
         g.prior += keep
         X = g.solve(X, scale=3.0)
+    elif not icp_prior:
+        # 절대 제약이 없으면 전체가 떠다니므로 첫 키프레임을 GLIM 자세(맵 원점 기준)에 고정한다
+        g.prior = [(0, G[0], np.array([1e-3, 1e-3, np.radians(0.01)]))]
+        print(f'연속 이동 {n - 1:,}개, 기존 맵 정합 없음 → 출발 자세 고정')
+        X = G.copy()
     else:
         g.prior = list(icp_prior)
         print(f'연속 이동 {n - 1:,}개, 기존 맵 정합 {len(g.prior):,}개')
@@ -298,9 +306,15 @@ def main():
         e0xy = np.hypot(e0[:, 0], e0[:, 1])
         print(f'재방문 어긋남: GLIM 원본 중앙 {np.median(e0xy):.2f} m / 최대 {e0xy.max():.2f} m → '
               f'최적화 후 중앙 {np.median(exy):.2f} m / 95% {np.percentile(exy, 95):.2f} m')
-    e = X[g.pi] - g.pm
-    pxy = np.hypot(e[:, 0], e[:, 1])
-    print(f'기존 맵 정합과의 차이: 중앙 {np.median(pxy):.2f} m, 95% {np.percentile(pxy, 95):.2f} m')
+    if args.anchors or icp_prior:
+        e = X[g.pi] - g.pm
+        pxy = np.hypot(e[:, 0], e[:, 1])
+        print(f'기존 맵 정합과의 차이: 중앙 {np.median(pxy):.2f} m, 95% {np.percentile(pxy, 95):.2f} m')
+    else:
+        if not len(loops):
+            print('재방문 정합이 없어 GLIM 궤적을 그대로 씁니다')
+        mv = np.hypot(*(X[:, :2] - G[:, :2]).T)
+        print(f'GLIM 궤적 대비 이동량: 중앙 {np.median(mv):.2f} m, 최대 {mv.max():.2f} m')
 
     # 키프레임 보정 C_i (2D) 를 GLIM 전체 궤적에 시간 보간
     dyaw = wrap(X[:, 2] - G[:, 2])

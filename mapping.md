@@ -65,6 +65,20 @@ cd ~/amr_ws
 ./map.sh build ~/map_bags/map_날짜시간
 ```
 
+자동 후처리: 라이다 정면 180°만 쌓고, 로봇이 지나간 자리(0.4 m 안)의 잔상과 높이 -0.2~3.5 m 밖의 점을 지운다.
+뒤쪽은 쌓지 않으므로 녹화할 때 통로를 **왕복**한다.
+
+벽이 두 겹으로 보이면 궤적 최적화를 켜서 다시 만든다(GLIM 부터 다시 돌아 더 오래 걸린다).
+
+```bash
+./map.sh build ~/map_bags/map_날짜시간 --optimize
+```
+
+- 로그의 `재방문 어긋남: GLIM 원본 … → 최적화 후 …` 가 줄었는지 본다.
+- 좌표가 조금 바뀌므로 **목적지를 새로 등록할 맵**에만 쓴다.
+- 후처리 없이 예전처럼 만들기: `FOV_DEG=360 CLEAN=0 ./map.sh build`
+- 지운 점 확인: `CloudCompare src/hero/maps/map_new/glim_dump/scans_clean_removed.ply`
+
 생성 위치:
 
 ```text

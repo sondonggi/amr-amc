@@ -4,8 +4,13 @@
 #
 #   ./map.sh record [이름]      운영 스택 종료 → 모터 + 라이다 + bag 녹화 시작
 #                               (다른 터미널에서 'tele' 로 조종, 끝나면 Ctrl+C)
-#   ./map.sh build [bag]        GLIM 으로 맵 생성 → src/hero/maps/map_new/
+#   ./map.sh build [bag] [--optimize]
+#                               GLIM 으로 맵 생성 → src/hero/maps/map_new/
 #                               (bag 생략 시 가장 최근 녹화, 운영 맵은 안 건드림)
+#                               정면 180° 만 쌓고 경로 위 잔상·높이 범위 밖 점은 자동 제거
+#                               --optimize: 벽이 두 겹일 때. 재방문 정합으로 궤적 최적화
+#                                 (좌표가 조금 바뀌므로 목적지를 새로 등록할 맵에만)
+#                               후처리 끄기: FOV_DEG=360 CLEAN=0 ./map.sh build
 #   ./map.sh apply [--new-site] map_new → map 적용 (기존 맵 자동 백업)
 #                               --new-site: local_graph.json 백업 후 목적지 초기화
 #   ./map.sh revert [백업]      백업 맵으로 되돌리기 (생략 시 가장 최근 백업)
@@ -179,7 +184,14 @@ cmd_record() {
 cmd_build() {
   ros_source
   ros2 pkg prefix glim_ros >/dev/null 2>&1 || die "GLIM 이 설치되지 않았습니다. 먼저 ./setup_mapping.sh 를 실행하세요."
-  local bag="${1:-}"
+  local bag="" optimize=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --optimize) optimize=1; shift ;;
+      -*) die "알 수 없는 옵션: $1" ;;
+      *)  bag="$1"; shift ;;
+    esac
+  done
   if [[ -z "$bag" ]]; then
     bag="$(ls -dt "$BAG_ROOT"/*/ 2>/dev/null | head -1)"
     [[ -n "$bag" ]] || die "$BAG_ROOT 에 녹화된 bag 이 없습니다. 먼저 ./map.sh record"
@@ -192,7 +204,8 @@ cmd_build() {
   rm -rf "$NEW_DIR"
   mkdir -p "$NEW_DIR"
   echo "  (완료까지 수 분~수십 분 걸립니다. 중간에 Ctrl+C 하지 마세요.)"
-  bash "$SCRIPTS/glim_offline_map.sh" "$bag" "$NEW_DIR/scans.pcd"
+  FOV_DEG="${FOV_DEG:-180}" CLEAN="${CLEAN:-1}" OPTIMIZE="$optimize" \
+    bash "$SCRIPTS/glim_offline_map.sh" "$bag" "$NEW_DIR/scans.pcd"
   echo "$bag" > "$NEW_DIR/SOURCE_BAG"
   show_new_map
 }

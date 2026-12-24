@@ -12,6 +12,9 @@ GLIM 의 상대 움직임을 그대로 쓴다.
 
 사용법:
   python3 map_align_bag.py <bag_dir> <traj_lidar.txt> <ref_map.pcd> <out_dir>
+
+첫 맵핑처럼 기존 맵이 없으면 <ref_map.pcd> 자리에 none 을 준다. 정합은 하지 않고
+map_posegraph.py 가 쓸 키프레임 스캔만 저장한다.
 """
 
 import argparse
@@ -128,7 +131,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('bag')
     ap.add_argument('traj')
-    ap.add_argument('ref_map')
+    ap.add_argument('ref_map', help="기존 맵 PCD. 'none' 이면 키프레임 스캔만 저장")
     ap.add_argument('out_dir')
     ap.add_argument('--every', type=int, default=5, help='몇 번째 스캔마다 정합할지 (10Hz 기준 5=0.5s)')
     ap.add_argument('--stack', type=int, default=3, help='정합 한 번에 쌓을 연속 스캔 수')
@@ -155,15 +158,19 @@ def main():
     print(f'GLIM 궤적 {len(times):,}개, {times[-1] - times[0]:.0f}s')
 
     t0 = time.time()
-    ref = read_pcd_xyz(os.path.expanduser(args.ref_map))
-    ref = ref[(ref[:, 2] > -0.3) & (ref[:, 2] < 3.6)]
-    ref = voxel_downsample(ref, 0.1)
-    tree = cKDTree(ref)
-    normals, planarity = estimate_normals(ref, tree)
-    keep = planarity > 0.3
-    ref, normals = ref[keep], normals[keep]
-    tree = cKDTree(ref)
-    print(f'기준 맵 {len(ref):,}점 (평면성 필터 후), {time.time() - t0:.1f}s')
+    has_ref = args.ref_map != 'none'
+    if has_ref:
+        ref = read_pcd_xyz(os.path.expanduser(args.ref_map))
+        ref = ref[(ref[:, 2] > -0.3) & (ref[:, 2] < 3.6)]
+        ref = voxel_downsample(ref, 0.1)
+        tree = cKDTree(ref)
+        normals, planarity = estimate_normals(ref, tree)
+        keep = planarity > 0.3
+        ref, normals = ref[keep], normals[keep]
+        tree = cKDTree(ref)
+        print(f'기준 맵 {len(ref):,}점 (평면성 필터 후), {time.time() - t0:.1f}s')
+    else:
+        print('기준 맵 없음: 키프레임 스캔만 저장')
 
     reader = rosbag2_py.SequentialReader()
     reader.open(rosbag2_py.StorageOptions(uri=os.path.expanduser(args.bag), storage_id='sqlite3'),
@@ -222,6 +229,9 @@ def main():
             continue
         scans_t.append(tk)
         scans_pts.append(local.astype(np.float32))
+        if not has_ref:
+            rows.append([tk, *Tg[:3, 3], 0, 0, 0, 0, 0, 0, 0, 9.9, 0, 0])
+            continue
         T0 = C @ Tg
         T, info = icp_p2plane(local, tree, ref, normals, T0)
         if info is None:
@@ -257,12 +267,17 @@ def main():
                   f'보정({sh[0]:+.2f},{sh[1]:+.2f})  겹침 {info["overlap"]:.2f} rmse {info["rmse"]:.3f} '
                   f'{"OK" if good else "skip"}  {time.time() - t0:.0f}s', flush=True)
 
+    if not scans_pts:
+        sys.exit('ERROR: 궤적 시간 범위 안에 쓸 수 있는 스캔이 없습니다')
     lens = np.array([len(s) for s in scans_pts])
     np.savez(os.path.join(args.out_dir, 'keyframe_scans.npz'), t=np.array(scans_t),
              offsets=np.concatenate([[0], np.cumsum(lens)]), pts=np.vstack(scans_pts))
     R = np.array(rows)
     np.savetxt(os.path.join(args.out_dir, 'align_keyframes.txt'), R, fmt='%.6f',
                header='t gx gy gz cx cy cz rx ry rz good rmse overlap inlier10')
+    if not has_ref:
+        print(f'키프레임 {len(R):,}개 저장: {args.out_dir} ({time.time() - t0:.0f}s)')
+        return
     good = R[:, 10] > 0.5
     print(f'정합 {len(R)}개 중 채택 {good.sum()}개 (보정 급변/누적 틀어짐으로 거부 {n_drift_reject}개)')
 
