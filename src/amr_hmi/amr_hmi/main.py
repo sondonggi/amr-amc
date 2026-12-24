@@ -47,7 +47,7 @@ from amr_hmi.error_events import (
 
 from PyQt5.QtCore import QObject, QPointF, QProcess, QRectF, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import (
-    QColor, QFont, QFontMetrics, QImage, QPainter, QPainterPath, QPen, QPixmap,
+    QColor, QFont, QFontMetrics, QImage, QIntValidator, QPainter, QPainterPath, QPen, QPixmap,
     QPolygonF,
 )
 from PyQt5.QtWidgets import (
@@ -649,6 +649,8 @@ class HmiRosNode(Node):
                 'step': data.get('step') if isinstance(data.get('step'), dict) else None,
                 'auto_dispatch': bool(data.get('auto_dispatch', True)),
                 'can_dispatch': bool(data.get('can_dispatch', False)),
+                'bus_number': data.get('bus_number'),
+                'bus_waiting': data.get('bus_waiting'),
             }
         self._notify_nav_update()
 
@@ -2080,6 +2082,8 @@ class AmrHmiWindow(QMainWindow):
         self._sequences: Dict[str, List[str]] = {}   # 스테이션 -> 경유점 이름 순서
         # "sequence_models" 키: 스테이션 -> 시퀀스를 수행하는 제품 모델명
         self._sequence_models: Dict[str, str] = {}
+        # "sequence_numbers" 키: 스테이션 -> 상위 시스템이 미션으로 보내는 번호
+        self._sequence_numbers: Dict[str, int] = {}
         self._seq_edit_station: Optional[str] = None  # 현재 편집 중인 호출벨
         self._seq_edit_steps: List[str] = []          # 편집 중 경유점 이름(작업본)
         self._seq_edit_dirty: bool = False            # 미저장 변경 여부
@@ -2520,7 +2524,9 @@ class AmrHmiWindow(QMainWindow):
             where = info.get('serving') or info.get('moving_to') or ''
             progress = f'  {index + 1}/{total}' if total > 1 and 0 <= index < total else ''
             detail = f'\n   {"작업중" if info.get("serving") else "이동"} · {where}' if where else ''
-            rows.append(('active', str(mission), f'▶ {mission}{progress}{detail}'))
+            bus = info.get('bus_number')
+            source = f'[상위 {bus}] ' if bus is not None else ''
+            rows.append(('active', str(mission), f'▶ {source}{mission}{progress}{detail}'))
         for order, station in enumerate(info.get('queue', []) or [], start=1):
             rows.append(('waiting', str(station), f'{order}. {station}'))
         return rows
@@ -3005,10 +3011,12 @@ class AmrHmiWindow(QMainWindow):
             index = int(step.get('index', -1))
         except (TypeError, ValueError):
             total, index = 0, -1
+        bus = info.get('bus_number')
+        source = '호출' if bus is None else f'상위 {bus}'
         if mission and total > 1 and 0 <= index < total:
-            suffix = f'  ·  호출 {mission}  {index + 1}/{total}'
+            suffix = f'  ·  {source} {mission}  {index + 1}/{total}'
         elif mission:
-            suffix = f'  ·  호출 {mission}'
+            suffix = f'  ·  {source} {mission}'
         if phase == 'serving':
             if self.ros_node.robot_work_required and not self.ros_node.robot_work_done:
                 return '로봇 작업 중 — 끝나면 작업 완료' + suffix, 'manual'
@@ -3343,7 +3351,7 @@ class AmrHmiWindow(QMainWindow):
         self.seq_model_edit.setPlaceholderText('모델명')
         self.seq_model_edit.setFixedHeight(32)
         self.seq_model_edit.setMinimumWidth(80)
-        self.seq_model_edit.textEdited.connect(self._seq_model_edited)
+        self.seq_model_edit.textEdited.connect(self._seq_meta_edited)
         title_row = QHBoxLayout()
         title_row.setSpacing(6)
         title_row.addWidget(self.seq_edit_title, stretch=1)
@@ -3353,10 +3361,24 @@ class AmrHmiWindow(QMainWindow):
         title_row.addWidget(self.seq_model_edit, stretch=1)
         seq_layout.addLayout(title_row)
 
-        seq_hint = QLabel('적은 순서만 갑니다. 복귀가 필요하면 마지막에 T1/T2를 넣으세요.')
+        seq_hint = QLabel('적은 순서만 갑니다.\n복귀는 마지막에 T1/T2 추가')
         seq_hint.setObjectName('HintLabel')
         seq_hint.setWordWrap(True)
-        seq_layout.addWidget(seq_hint)
+        # 상위 시스템이 hero/robot/<호기>/bus 의 calld 로 보내는 번호.
+        self.seq_number_edit = QLineEdit()
+        self.seq_number_edit.setPlaceholderText('없음')
+        self.seq_number_edit.setToolTip('상위 시스템이 이 번호를 보내면 이 시퀀스를 자동으로 돕니다')
+        self.seq_number_edit.setValidator(QIntValidator(1, 9999, self.seq_number_edit))
+        self.seq_number_edit.setFixedSize(68, 32)
+        self.seq_number_edit.textEdited.connect(self._seq_meta_edited)
+        number_label = QLabel('상위 번호')
+        number_label.setObjectName('FieldLabel')
+        hint_row = QHBoxLayout()
+        hint_row.setSpacing(6)
+        hint_row.addWidget(seq_hint, stretch=1)
+        hint_row.addWidget(number_label)
+        hint_row.addWidget(self.seq_number_edit)
+        seq_layout.addLayout(hint_row)
 
         self.seq_edit_list = self._configure_scroll_list(QListWidget())
         seq_layout.addWidget(self.seq_edit_list, stretch=1)
@@ -3414,6 +3436,22 @@ class AmrHmiWindow(QMainWindow):
             for key, value in (raw_models.items() if isinstance(raw_models, dict) else [])
             if str(value).strip()
         }
+        raw_numbers = self._extra_graph_keys.get('sequence_numbers', {})
+        self._sequence_numbers = {}
+        for key, value in (raw_numbers.items() if isinstance(raw_numbers, dict) else []):
+            try:
+                self._sequence_numbers[str(key)] = int(value)
+            except (TypeError, ValueError):
+                continue
+
+    def _store_sequence_keys(self) -> None:
+        """시퀀스와 딸린 값(모델명·상위 번호)을 저장할 키에 반영한다. 시퀀스가 없으면 번호도 없다."""
+        self._sequence_numbers = {
+            key: number for key, number in self._sequence_numbers.items() if key in self._sequences
+        }
+        self._extra_graph_keys['sequences'] = self._sequences
+        self._extra_graph_keys['sequence_models'] = self._sequence_models
+        self._extra_graph_keys['sequence_numbers'] = self._sequence_numbers
 
     def _populate_seq_bells(self) -> None:
         """호출벨(스테이션) 목록을 채운다. home 타입은 제외."""
@@ -3432,7 +3470,9 @@ class AmrHmiWindow(QMainWindow):
             model = self._sequence_models.get(name, '')
             if model:
                 suffix += f' · {model}'
-            item = QListWidgetItem(f'{name}{suffix}')
+            number = self._sequence_numbers.get(name)
+            prefix = f'[{number}] ' if number is not None else ''
+            item = QListWidgetItem(f'{prefix}{name}{suffix}')
             item.setData(Qt.UserRole, name)
             self.seq_bell_list.addItem(item)
             if name == prev:
@@ -3483,11 +3523,12 @@ class AmrHmiWindow(QMainWindow):
         self._seq_edit_station = station
         self._seq_edit_steps = list(self._sequences.get(station, []))
         self.seq_model_edit.setText(self._sequence_models.get(station, ''))
+        self.seq_number_edit.setText(str(self._sequence_numbers.get(station, '')))
         self._seq_edit_dirty = False
         self._seq_edit_refresh_list()
         self._update_seq_edit_ui()
 
-    def _seq_model_edited(self, _text: str) -> None:
+    def _seq_meta_edited(self, _text: str) -> None:
         if self._seq_edit_station is None:
             return
         self._seq_edit_dirty = True
@@ -3551,6 +3592,22 @@ class AmrHmiWindow(QMainWindow):
                 '존재하지 않는 노드가 있습니다: ' + ', '.join(missing),
             )
             return
+        number_text = self.seq_number_edit.text().strip()
+        number = int(number_text) if number_text else None
+        if number is not None:
+            owner = next(
+                (key for key, value in self._sequence_numbers.items()
+                 if value == number and key != station), None,
+            )
+            problem = (
+                '번호는 1부터 쓸 수 있습니다.' if number < 1 else
+                '경유점이 없는 시퀀스에는 상위 번호를 지정할 수 없습니다.'
+                if not self._seq_edit_steps else
+                f"상위 번호 {number}은(는) '{owner}' 시퀀스가 쓰고 있습니다." if owner else ''
+            )
+            if problem:
+                QMessageBox.warning(self, '시퀀스 저장', problem)
+                return
         if self._seq_edit_steps:
             self._sequences[station] = list(self._seq_edit_steps)
         else:
@@ -3560,9 +3617,12 @@ class AmrHmiWindow(QMainWindow):
             self._sequence_models[station] = model
         else:
             self._sequence_models.pop(station, None)
-        # local_graph.json 의 "sequences"/"sequence_models" 키로 영속화(navi 는 무시하는 추가 키).
-        self._extra_graph_keys['sequences'] = self._sequences
-        self._extra_graph_keys['sequence_models'] = self._sequence_models
+        if number is not None:
+            self._sequence_numbers[station] = number
+        else:
+            self._sequence_numbers.pop(station, None)
+        # local_graph.json 의 추가 키로 영속화한다(navi 는 무시).
+        self._store_sequence_keys()
         try:
             self._write_graph()
         except Exception as e:
@@ -3575,6 +3635,7 @@ class AmrHmiWindow(QMainWindow):
             f'시퀀스 저장: {station} = '
             + (' → '.join(self._seq_edit_steps) if self._seq_edit_steps else '(삭제)')
             + (f' (모델 {model})' if model else '')
+            + (f' (상위 번호 {number})' if number is not None else '')
         )
 
     def _seq_edit_refresh_list(self) -> None:
@@ -3599,8 +3660,10 @@ class AmrHmiWindow(QMainWindow):
             self._set_label_text(self.seq_edit_title, '시퀀스 (호출벨 선택)')
         self.seq_add_btn.setEnabled(has_station)
         self.seq_model_edit.setEnabled(has_station)
+        self.seq_number_edit.setEnabled(has_station)
         if not has_station:
             self.seq_model_edit.clear()
+            self.seq_number_edit.clear()
         self.seq_up_btn.setEnabled(has_station)
         self.seq_down_btn.setEnabled(has_station)
         self.seq_remove_btn.setEnabled(has_station)
@@ -6352,10 +6415,11 @@ class AmrHmiWindow(QMainWindow):
                 new_name if step == old_name else step for step in steps
             ]
         self._sequences = updated
-        self._extra_graph_keys['sequences'] = self._sequences
         if old_name in self._sequence_models:
             self._sequence_models[new_name] = self._sequence_models.pop(old_name)
-            self._extra_graph_keys['sequence_models'] = self._sequence_models
+        if old_name in self._sequence_numbers:
+            self._sequence_numbers[new_name] = self._sequence_numbers.pop(old_name)
+        self._store_sequence_keys()
         if self._seq_edit_station == old_name:
             self._seq_edit_station = new_name
         self._seq_edit_steps = [
@@ -6563,7 +6627,7 @@ class AmrHmiWindow(QMainWindow):
             elif key not in dropped:
                 dropped.append(key)
         self._sequences = updated
-        self._extra_graph_keys['sequences'] = self._sequences
+        self._store_sequence_keys()
         if self._seq_edit_station and self._seq_edit_station not in self._sequences:
             self._seq_edit_steps = []
             self._seq_edit_dirty = False
@@ -6582,9 +6646,8 @@ class AmrHmiWindow(QMainWindow):
             if kept:
                 updated[key] = kept
         self._sequences = updated
-        self._extra_graph_keys['sequences'] = self._sequences
-        if self._sequence_models.pop(name, None) is not None:
-            self._extra_graph_keys['sequence_models'] = self._sequence_models
+        self._sequence_models.pop(name, None)
+        self._store_sequence_keys()
         if self._seq_edit_station == name:
             self._seq_edit_station = None
             self._seq_edit_steps = []
@@ -6772,7 +6835,10 @@ class AmrHmiWindow(QMainWindow):
         if serving:
             parts.append(f'호출 처리중: {serving}')
         elif moving:
-            parts.append(f'이동중: {moving}')
+            bus = info.get('bus_number')
+            parts.append(f'이동중: {moving}' if bus is None else f'상위 미션 {bus} 이동중: {moving}')
+        if info.get('bus_waiting') is not None:
+            parts.append(f'다음 상위 미션 {info["bus_waiting"]}')
         if queue:
             parts.append(f'대기 {len(queue)}: {", ".join(str(q) for q in queue)}')
             if info.get('can_dispatch') and not info.get('auto_dispatch', True):

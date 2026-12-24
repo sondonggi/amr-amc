@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AMR 그래프(노드/엣지)와 상태를 MQTT 브로커에 발행
+"""AMR 그래프(노드/엣지)와 상태를 MQTT 브로커에 발행하고, 상위 미션 번호를 받는다
 
 Subscribes:
   /navigation_state (std_msgs/String)  idle|navigating|arrived|failed|canceled
@@ -33,6 +33,12 @@ Publishes (MQTT):
    "calls": [{"order", "callId", "station", "steps", "stepIndex"}]}
   (event/calls 규칙은 bell_call/call_manager_node.py 참고)
 
+Subscribes (MQTT):
+  hero/robot/<robot_id>/bus     상위 시스템이 콜이 없을 때 주기적으로 보내는 미션
+  {"amrId": "1", "calld": 7}    calld(또는 callId) = HMI 시퀀스 탭에서 지정한 번호
+  -> /bus_mission (std_msgs/Int32). 수행 여부는 call_manager 가 판단한다.
+  retain 메시지는 예전 지시라서 버린다(재접속·재시작하자마자 출발하는 것 방지).
+
 Parameters:
   robot_id          (기본: HERO_ROBOT_ID > ~/.hero/robot_name 의 숫자 > 1)
   broker_host       (기본: MQTT_BROKER_HOST 또는 192.168.10.95)
@@ -57,7 +63,7 @@ import rclpy
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import QoSDurabilityPolicy, QoSProfile, QoSReliabilityPolicy
-from std_msgs.msg import Bool, String
+from std_msgs.msg import Bool, Int32, String
 from tf2_ros import Buffer, TransformListener
 
 from publish_graph_mqtt import (
@@ -92,6 +98,21 @@ def sntp_offset(host: str, port: int = 123, timeout: float = 2.0):
     return ((t2 - t1) + (t3 - t4)) / 2.0, (t4 - t1) - (t3 - t2)
 
 
+def parse_bus_payload(payload: bytes, robot_id: int) -> int:
+    """상위 미션 메시지의 시퀀스 번호. 형식이 틀리거나 다른 호기 것이면 ValueError."""
+    data = json.loads(payload)
+    if not isinstance(data, dict):
+        raise ValueError("JSON 객체가 아님")
+    amr_id = str(data.get("amrId", "")).strip()
+    if not amr_id.isdecimal() or int(amr_id) != robot_id:
+        raise ValueError(f"amrId 불일치: {data.get('amrId')!r}")
+    raw = data.get("calld", data.get("callId"))
+    text = "" if isinstance(raw, bool) else str(raw).strip()
+    if not text.isdecimal() or not 1 <= int(text) <= 2**31 - 1:
+        raise ValueError(f"시퀀스 번호가 아님: {raw!r}")
+    return int(text)
+
+
 def _latched_qos() -> QoSProfile:
     return QoSProfile(
         depth=1,
@@ -120,6 +141,7 @@ class AmrMqttBridge(Node):
         self.time_sync_sec = float(self.get_parameter("time_sync_sec").value)
         self.status_topic = f"hero/robot/{self.robot_id}/status"
         self.call_topic = f"hero/robot/{self.robot_id}/call"
+        self.bus_topic = f"hero/robot/{self.robot_id}/bus"
         self.graph_topic = graph_topic(self.robot_id)
         self.graph_path = resolve_graph_path()
 
@@ -162,9 +184,12 @@ class AmrMqttBridge(Node):
         )
         self._call_settle_timer = self.create_timer(CALL_REPLAY_SETTLE_SEC, self._flush_call_replay)
 
+        self.bus_pub = self.create_publisher(Int32, "bus_mission", 10)
+
         self.mqtt = make_mqtt_client(f"hero_amr_{self.robot_id}")
         self.mqtt.on_connect = self._on_connect
         self.mqtt.on_disconnect = self._on_disconnect
+        self.mqtt.message_callback_add(self.bus_topic, self._on_bus)
         self.mqtt.reconnect_delay_set(min_delay=1, max_delay=10)
         self.mqtt.connect_async(host, port, keepalive=30)
         self.mqtt.loop_start()
@@ -175,7 +200,7 @@ class AmrMqttBridge(Node):
         self.get_logger().info(
             f"MQTT {host}:{port} amrid={self.robot_id} graph={self.graph_path} "
             f"topics={self.graph_topic}, {self.status_topic} (status {period:.1f}s), {self.call_topic} "
-            f"time_server={self.time_server}:{self.time_server_port}"
+            f"수신={self.bus_topic} time_server={self.time_server}:{self.time_server_port}"
         )
 
     def _time_sync_loop(self) -> None:
@@ -203,6 +228,7 @@ class AmrMqttBridge(Node):
     def _on_connect(self, client, userdata, flags, reason_code, properties=None):
         if reason_code == 0:
             self.get_logger().info("MQTT 연결됨")
+            client.subscribe(self.bus_topic, qos=1)     # 재연결 때마다 다시 구독해야 한다
             # 브로커 재시작 등으로 retain 이 사라졌을 수 있어 연결될 때마다 다시 보낸다.
             self._graph_sent = None
             if self._call_last is not None:
@@ -214,6 +240,18 @@ class AmrMqttBridge(Node):
         # paho 1.x: (rc) / 2.x: (flags, reason_code, properties)
         reason_code = args[1] if len(args) > 1 else args[0]
         self.get_logger().warn(f"MQTT 연결 끊김: {reason_code} (자동 재연결)")
+
+    def _on_bus(self, client, userdata, message) -> None:
+        if message.retain:
+            self.get_logger().warn(f"상위 미션 무시(retain 된 예전 지시): {message.payload!r}")
+            return
+        try:
+            number = parse_bus_payload(message.payload, self.robot_id)
+        except ValueError as exc:
+            self.get_logger().warn(f"상위 미션 무시: {exc} payload={message.payload[:200]!r}")
+            return
+        self.get_logger().info(f"상위 미션 수신: {number}")
+        self.bus_pub.publish(Int32(data=number))
 
     def _on_state(self, msg: String) -> None:
         state = msg.data
