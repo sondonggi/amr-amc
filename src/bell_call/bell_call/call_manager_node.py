@@ -78,6 +78,8 @@ SLOW_GOAL_PREFIX = "slow@"
 # navi.py 는 로봇 작업 중이거나 취소 직후에 받은 goal 을 상태 발행 없이 버린다.
 # 이 시간 안에 응답이 없으면 같은 goal 을 다시 보낸다.
 GOAL_ACK_TIMEOUT_SEC = 5.0
+# 이동 실패 뒤 재시도 간격. 바로 다시 보내면 위치가 튄 순간에 재시도를 다 써 버린다.
+NAV_RETRY_DELAY_SEC = 1.0
 
 SRC_CALL = "call"
 SRC_BUS = "bus"
@@ -149,6 +151,7 @@ class CallManagerNode(Node):
         self._last_nav = ST_IDLE
         self._external_move = False     # HMI가 /goal_node 로 보낸 수동 이동
         self._last_sent_goal = ("", -1e9)  # 자기 goal 메아리 구분용 (이름, 시각)
+        self._retry_at = None           # 이동 실패 뒤 다시 보낼 시각
         self._goal_acked = True         # 보낸 goal 에 navi 가 상태로 응답했는지
 
         # 호출벨(스테이션)별 시퀀스: {"1": ["1-1","1-2","1"], ...}
@@ -195,6 +198,7 @@ class CallManagerNode(Node):
         self.create_subscription(String, "call_complete", self._on_call_complete, 10)
         self.create_subscription(String, "call_cancel", self._on_call_cancel, 10)
         self.create_subscription(String, "goal_node", self._on_goal_node, 10)
+        self.create_subscription(Empty, "navigation_cancel", self._on_navigation_cancel, 10)
         self.create_subscription(String, "call_dispatch", self._on_call_dispatch, 10)
         self.create_subscription(Bool, "call_auto_dispatch", self._on_auto_dispatch, 10)
 
@@ -292,9 +296,26 @@ class CallManagerNode(Node):
         sent_name, sent_at = self._last_sent_goal
         if name == sent_name and self._now() - sent_at < 2.0:
             return                              # 우리가 보낸 goal 이 취소 뒤 늦게 되돌아옴
+        if self._retry_at is not None:
+            self._drop_retry()                  # 재시도 대기 중 다른 곳으로 수동 이동
         # HMI 수동 목적지. 미션으로 넣지 않고, 도착할 때까지 큐를 끼워 넣지 않는다.
         self._external_move = True
         self.get_logger().info(f"수동 이동 감지 -> '{name}'")
+
+    def _on_navigation_cancel(self, _msg: Empty):
+        # navi 가 이미 failed 라 canceled 를 내지 않는다. 여기서 버리지 않으면
+        # 운영자가 취소한 뒤에 재시도로 다시 출발한다.
+        if self._retry_at is not None:
+            self._drop_retry()
+
+    def _drop_retry(self):
+        self.get_logger().warn(f"재시도 대기 중 취소 — 미션 '{self._mission}' 폐기")
+        self._mission_event("canceled")
+        self._bus_waiting = None
+        self._clear_mission()
+        self.current = None
+        self.state = ST_IDLE
+        self._publish_queue()
 
     def _on_call_dispatch(self, msg: String):
         station = (msg.data or "").strip()
@@ -405,6 +426,7 @@ class CallManagerNode(Node):
             else:
                 return
         elif nav == "navigating":
+            self._retry_at = None
             # HMI 수동 이동 중이면 대기 큐를 끼워 넣지 않는다.
             if self._hold_after_fail:
                 self._hold_after_fail = False
@@ -412,7 +434,10 @@ class CallManagerNode(Node):
         self._try_dispatch("resume")
 
     def _on_localization_ready(self, msg: Bool):
-        self._localization_ready = bool(msg.data)
+        ready = bool(msg.data)
+        if ready and not self._localization_ready and self._retry_at is not None:
+            self._retry_at = self._now() + NAV_RETRY_DELAY_SEC
+        self._localization_ready = ready
 
     def _on_drive_mode(self, msg: String):
         self._manual_mode = (msg.data or "").strip().lower() == "manual"
@@ -613,6 +638,7 @@ class CallManagerNode(Node):
         self._send_goal(node)
 
     def _clear_mission(self):
+        self._retry_at = None
         self._mission = None
         self._mission_source = SRC_CALL
         self._bus_number = None
@@ -690,17 +716,24 @@ class CallManagerNode(Node):
         msg.data = f"{SLOW_GOAL_PREFIX}{station}" if self.slow_mode else station
         self._last_sent_goal = (station, self._now())
         self._goal_acked = False
+        self._retry_at = None
         self.goal_pub.publish(msg)
         self.get_logger().info(f"호출 처리 -> '{station}' 전송  대기열={self.queue}")
         self._publish_queue()
 
     def _on_nav_failed(self):
+        if self._retry_at is not None:
+            return                              # 같은 실패의 반복 발행
+        if not self._localization_ready:
+            # 위치를 잃어서 난 실패는 재시도 횟수를 쓰지 않고 복구를 기다린다.
+            self.get_logger().warn(f"위치 상실 — '{self.current}' 미션 유지, 복구되면 다시 전송")
+            self._retry_at = self._now() + NAV_RETRY_DELAY_SEC
+            return
         self.retries += 1
         if self.retries <= self.nav_retry_count:
             self.get_logger().warn(
                 f"이동 실패 '{self.current}' — 재시도 {self.retries}/{self.nav_retry_count}")
-            # 재시도는 카운트를 보존해야 하므로 _send_goal 직접 호출
-            self._send_goal(self.current)
+            self._retry_at = self._now() + NAV_RETRY_DELAY_SEC
             return
         self.get_logger().error(
             f"이동 실패 '{self.current}' — 미션 보류, 리셋 전까지 다음 호출 금지"
@@ -750,6 +783,10 @@ class CallManagerNode(Node):
                 and self._now() - self._serve_started >= self.serve_timeout):
             self.get_logger().info(f"서빙 timeout({self.serve_timeout:.0f}s) — 자동 완료")
             self._complete_current("timeout")
+        if (self._retry_at is not None and self._localization_ready
+                and self._now() >= self._retry_at):
+            # 재시도는 카운트를 보존해야 하므로 _send_goal 직접 호출
+            self._send_goal(self.current)
         if (self.state in (ST_NAVIGATING, ST_RETURNING) and not self._goal_acked
                 and self._now() - self._last_sent_goal[1] >= GOAL_ACK_TIMEOUT_SEC):
             self.get_logger().warn(

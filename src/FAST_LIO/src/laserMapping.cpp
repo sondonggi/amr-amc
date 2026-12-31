@@ -351,11 +351,68 @@ V3D latest_imu_ang_vel_(Zero3d);
 V3D latest_imu_lin_acc_(Zero3d);
 mutex mtx_imu_latest;
 
+// Accelerometer spike guard. On 2026-12-31 the MID-360 z accelerometer of AMR#2
+// repeatedly read up to 4 g (one-sided, gyro and x/y quiet) for 0.3-1 s while
+// driving. FAST-LIO integrated that into several m/s of climb and diverged.
+// Samples farther than acc_spike_threshold (in g) from the slowly tracked
+// gravity vector are replaced by that vector; LiDAR still observes real motion.
+bool   acc_spike_filter_en = true;
+double acc_spike_threshold = 0.3;
+V3D    acc_baseline_(Zero3d);
+bool   acc_baseline_ready_ = false;
+int    acc_spike_count_ = 0;
+double acc_spike_peak_g_ = 0.0;
+double acc_spike_last_log_ = 0.0;
+
+void filter_acc_spike(sensor_msgs::msg::Imu &msg)
+{
+    if (!acc_spike_filter_en) return;
+
+    const V3D acc(msg.linear_acceleration.x, msg.linear_acceleration.y, msg.linear_acceleration.z);
+    const double norm = acc.norm();
+    if (!acc_baseline_ready_)
+    {
+        // Livox publishes g, other drivers m/s^2. Never start from a spike.
+        const bool plausible = (norm > 0.8 && norm < 1.2) ||
+                               (norm > 0.8 * G_m_s2 && norm < 1.2 * G_m_s2);
+        if (!plausible) return;
+        acc_baseline_ = acc;
+        acc_baseline_ready_ = true;
+        return;
+    }
+
+    const double one_g = acc_baseline_.norm();
+    const double deviation_g = (acc - acc_baseline_).norm() / one_g;
+    if (std::isfinite(deviation_g) && deviation_g <= acc_spike_threshold)
+    {
+        acc_baseline_ += 0.005 * (acc - acc_baseline_);  // ~1 s at 200 Hz
+    }
+    else
+    {
+        msg.linear_acceleration.x = acc_baseline_(0);
+        msg.linear_acceleration.y = acc_baseline_(1);
+        msg.linear_acceleration.z = acc_baseline_(2);
+        acc_spike_count_ ++;
+        acc_spike_peak_g_ = max(acc_spike_peak_g_, norm / one_g);
+    }
+
+    const double now = get_time_sec(msg.header.stamp);
+    if (acc_spike_count_ > 0 && fabs(now - acc_spike_last_log_) > 5.0)
+    {
+        RCLCPP_WARN(rclcpp::get_logger("fastlio_mapping"),
+                    "IMU acceleration spikes rejected: %d samples, peak %.2f g. Check LiDAR mount/IMU.",
+                    acc_spike_count_, acc_spike_peak_g_);
+        acc_spike_last_log_ = now;
+        acc_spike_count_ = 0;
+        acc_spike_peak_g_ = 0.0;
+    }
+}
+
 void imu_cbk(const sensor_msgs::msg::Imu::UniquePtr msg_in)
 {
     publish_count ++;
     sensor_msgs::msg::Imu::SharedPtr msg(new sensor_msgs::msg::Imu(*msg_in));
-    
+    filter_acc_spike(*msg);
 
     msg->header.stamp = get_ros_time(get_time_sec(msg_in->header.stamp) - time_diff_lidar_to_imu);
     if (abs(timediff_lidar_wrt_imu) > 0.1 && time_sync_en)
@@ -885,6 +942,8 @@ public:
         this->declare_parameter<double>("mapping.acc_cov", 0.1);
         this->declare_parameter<double>("mapping.b_gyr_cov", 0.0001);
         this->declare_parameter<double>("mapping.b_acc_cov", 0.0001);
+        acc_spike_filter_en = this->declare_parameter<bool>("mapping.acc_spike_filter_en", true);
+        acc_spike_threshold = this->declare_parameter<double>("mapping.acc_spike_threshold", 0.3);
         this->declare_parameter<double>("preprocess.blind", 0.01);
         this->declare_parameter<int>("preprocess.lidar_type", AVIA);
         this->declare_parameter<int>("preprocess.scan_line", 16);

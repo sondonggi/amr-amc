@@ -86,6 +86,9 @@ WAYPOINT_ON_ROUTE_M = 0.25
 MAX_OFF_EDGE_M = 0.6
 PATH_RESOLUTION_M = 0.10
 FOLLOW_RETRY_DELAY_SEC = 2.0
+# 위치가 튀면 상실 판정보다 경로 이탈이 먼저 보일 수 있다. 멈춘 채 이 시간 동안
+# 계속 벗어나 있을 때만 실패로 본다.
+OFF_EDGE_CONFIRM_SEC = 3.0
 # 이동 취소 직후 이 시간 안에 도착한 목적지는 취소 전에 보낸 명령으로 보고 버린다.
 CANCEL_GOAL_GUARD_SEC = 0.5
 # 장애물·위치정지 없이 FollowPath 가 보내자마자(QUICK_ABORT_SEC 안) 연속
@@ -1830,6 +1833,32 @@ class LocalNavBridge(Node):
     # ------------------------------------------------------------------
     # Navigation
     # ------------------------------------------------------------------
+    def _wait_localization(self, destination_name: str, deadline: float) -> float:
+        """위치를 잃은 동안 멈춰서 기다린다. 기다린 만큼 늘린 deadline 을 반환한다.
+
+        튄 위치로 경로를 만들면 '경로 이탈'로 미션이 실패하므로, 경로를 계산하기
+        전에 부른다. 취소되면 바로 돌아오므로 호출한 쪽에서 취소를 확인한다.
+        """
+        if not self._localization_paused:
+            return deadline
+        started = time.time()
+        self._publish_route_path(None)
+        self._set_state(
+            "navigating",
+            f"localization lost; holding until clear ({destination_name})",
+        )
+        clear_since = None
+        while rclpy.ok() and not self._cancel_requested:
+            self._publish_zero_cmd_vel()
+            if self._localization_paused:
+                clear_since = None
+            elif clear_since is None:
+                clear_since = time.time()
+            elif time.time() - clear_since >= 1.0:
+                break
+            time.sleep(0.1)
+        return deadline + (time.time() - started)
+
     def _follow_segment(
         self,
         segment_nodes: List[GraphNode],
@@ -1858,8 +1887,13 @@ class LocalNavBridge(Node):
         )
         route_names = " -> ".join(node.name for node in segment_nodes)
         goal_node = segment_nodes[-1]
+        off_since = None
 
         while not self._cancel_requested and time.time() < deadline:
+            if self._localization_paused:
+                off_since = None
+                deadline = self._wait_localization(destination_name, deadline)
+                continue
             if direct_mode:
                 path = self._build_route_path(
                     [goal_node], final_yaw_override
@@ -1872,6 +1906,19 @@ class LocalNavBridge(Node):
 
             if build_status == "done":
                 return True, deadline
+            if path is None:
+                if off_since is None:
+                    off_since = time.time()
+                    self.get_logger().warn(
+                        f"cannot build path ({build_status}); stopped, "
+                        f"rechecking for {OFF_EDGE_CONFIRM_SEC:.0f}s"
+                    )
+                if time.time() - off_since < OFF_EDGE_CONFIRM_SEC:
+                    self._publish_zero_cmd_vel()
+                    time.sleep(0.1)
+                    continue
+            else:
+                off_since = None
             if build_status == "off_edge":
                 self._publish_zero_cmd_vel()
                 self._publish_route_path(None)
@@ -2013,6 +2060,9 @@ class LocalNavBridge(Node):
                 turn_yaw,
             ) in enumerate(segments):
                 self._active_route_nodes = list(segment_nodes)
+                deadline = self._wait_localization(destination_name, deadline)
+                if self._cancel_requested:
+                    return
 
                 # stop_turn 사이 세그먼트는 티칭 엣지를 이은 단일 Path 로 한 번만
                 # FollowPath. 중간 노드에서는 멈추지 않고, stop_turn 노드에서만

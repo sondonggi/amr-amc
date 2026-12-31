@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 import rclpy
-from std_msgs.msg import Bool, Int32, String
+from std_msgs.msg import Bool, Empty, Int32, String
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from bell_call import call_manager_node as cm  # noqa: E402
@@ -273,7 +273,9 @@ def test_cancel_all_during_preempt(robot):
 
 def test_bus_failure_is_dropped_until_reset(robot):
     robot.bus(7)
-    robot.nav(*['navigating', 'failed'] * 3)
+    for _ in range(3):
+        robot.nav('navigating', 'failed')
+        robot.tick(1.5)
     assert robot.goals == ['A'] * 3
     assert robot.running is None and robot.node.queue == []
     robot.bus(7)
@@ -281,6 +283,42 @@ def test_bus_failure_is_dropped_until_reset(robot):
     robot.nav('idle')
     robot.bus(7)
     assert robot.running == ('bus', 'A')
+
+
+def lose_position(robot):
+    robot.bell('A')
+    robot.nav('navigating')
+    robot.node._on_localization_ready(Bool(data=False))
+    robot.nav('failed')
+    robot.tick(30)
+    assert robot.goals == ['A'] and robot.running == ('call', 'A')
+
+
+def test_mission_continues_after_localization_recovers(robot):
+    lose_position(robot)
+    robot.nav('failed')
+    robot.node._on_localization_ready(Bool(data=True))
+    robot.nav('idle')
+    robot.tick(2)
+    assert robot.goals == ['A', 'A'] and robot.node.retries == 0
+    robot.arrive()
+    assert robot.node.state == cm.ST_SERVING
+
+
+@pytest.mark.parametrize('how', ['navi', 'all', 'manual'])
+def test_cancel_while_lost_does_not_restart(robot, how):
+    lose_position(robot)
+    if how == 'navi':
+        robot.node._on_navigation_cancel(Empty())
+        robot.nav('idle')
+    elif how == 'all':
+        robot.node._on_call_cancel(String(data='all'))
+        robot.nav('idle')
+    else:
+        robot.node._on_goal_node(String(data='T2'))
+    robot.node._on_localization_ready(Bool(data=True))
+    robot.tick(10)
+    assert robot.goals == ['A'] and robot.running is None
 
 
 def test_bus_not_started_when_robot_is_not_free(robot):
