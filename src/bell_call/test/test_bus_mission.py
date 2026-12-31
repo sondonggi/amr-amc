@@ -162,7 +162,21 @@ def test_call_preempts_bus_then_bus_resumes_after_home(robot):
     robot.bus(3)
     assert robot.running == ('bus', 'B')
     types = [c['event']['type'] for c in robot.calls if c['event']]
-    assert types == ['requested', 'started', 'arrived', 'stepDone', 'completed']
+    assert types == ['canceled', 'requested', 'started', 'arrived', 'stepDone', 'completed']
+    canceled = next(c['event'] for c in robot.calls if c['event'] and c['event']['type'] == 'canceled')
+    assert canceled['callId'] == '7'
+
+
+def test_bell_preempt_reports_bus_canceled_with_sequence_number(robot):
+    robot.bus(7)
+    robot.nav('navigating')
+    robot.calls.clear()
+    robot.bell('C')
+    assert robot.calls[0]['event'] == {'type': 'canceled', 'callId': '7', 'station': 'A'}
+    assert [c['station'] for c in robot.calls[0]['calls']] == ['C']
+    assert robot.calls[1]['event']['type'] == 'requested'
+    assert robot.calls[1]['event']['station'] == 'C'
+    assert robot.calls[1]['calls'][0]['station'] == 'C'
 
 
 def test_goal_waits_for_navi_cancel_guard(robot):

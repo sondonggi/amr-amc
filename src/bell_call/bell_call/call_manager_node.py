@@ -19,8 +19,9 @@ call_manager_node
     번호부터 다시 수행한다.
   - 상위 미션 중 받은 다른 번호는 한 건만 대기시키고 새 번호로 덮어쓴다.
   - 상위 미션 중 호출벨이 눌리면 이동을 취소하고 콜 미션을 시작한다. 취소된 상위
-    미션은 되살리지 않는다.
-  - 콜이 아니므로 /call_status 의 calls·event 에는 넣지 않는다.
+    미션은 되살리지 않는다. 이때 /call_status 에 event.type=canceled,
+    callId=상위 미션 번호(문자열, 예: "7") 를 한 번 보낸 뒤 호출벨 requested 를 보낸다.
+  - 그 외에는 콜이 아니므로 /call_status 의 calls·event 에는 넣지 않는다.
 
 구독:
   /bell_event        (std_msgs/String)  "call:<station>" / "clear:<station>"
@@ -479,11 +480,23 @@ class CallManagerNode(Node):
             return
         self.get_logger().info(
             f"콜 우선 — 상위 미션 {self._bus_number} 취소, 대기열={self.queue}")
+        self._report_bus_canceled()
         self._clear_mission()
         self.current = None
         self.state = ST_IDLE
         self._send_preempt_cancel()
         self._publish_queue()
+
+    def _report_bus_canceled(self):
+        """호출벨에 밀려 끊긴 상위 미션을 서버 이력용 canceled 로 알린다."""
+        if self._bus_number is None:
+            return
+        steps = self._seq_steps
+        self._terminal_event = {
+            "type": "canceled",
+            "callId": str(self._bus_number),
+            "station": steps[0] if steps else (self._mission or ""),
+        }
 
     def _send_preempt_cancel(self):
         self._preempt_sent_at = self._now()
@@ -622,7 +635,10 @@ class CallManagerNode(Node):
         self.queue.append(station)
         self._bus_waiting = None
         self.get_logger().info(f"호출 추가: '{station}'  대기열={self.queue}")
-        self._publish_queue()
+        # 상위 미션을 바로 끊을 수 있으면 canceled 다음에 requested 를 보낸다.
+        # 이어서 출발 대기 중이면 취소가 미뤄지므로 호출 접수만 먼저 알린다.
+        if not self._bus_running() or self._resume_pending:
+            self._publish_queue()
 
     def _remove_from_queue(self, station: str):
         if station in self.queue:
